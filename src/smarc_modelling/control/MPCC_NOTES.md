@@ -72,6 +72,14 @@ evidence about the fixed model.
     measurable improvement of the LCG parking.
   Suggested instead: a depth-hold mode routing depth through VBS, or pitch
   toward zero everywhere with contour/lag doing the path tracking.
+- **Progress target `v_target`** (with `bounds.surge` lowered in lockstep):
+  0.4 -> 0.3 on the 180-degree-return trajectory, because at 0.4 the vehicle
+  carried enough lateral momentum out of the pivot to overshoot the line
+  ("oversteer, can't rejoin"). 0.3 -> 0.2 was tried against post-pivot sway
+  and reverted: rudder force scales with v^2, so at 0.2 the yaw moment
+  (~44 % of the 0.3 value) could not complete the U-turn. Post-pivot sway
+  was handled instead by a shorter tail on the trajectory
+  (gentle_dive_test_wide_2_pchip_y_short_tail).
 
 ## Couplings between settings
 
