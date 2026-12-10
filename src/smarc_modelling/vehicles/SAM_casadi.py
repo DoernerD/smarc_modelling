@@ -78,22 +78,21 @@ Refactored: David Doerner
 
 import casadi as ca
 import numpy as np
-from sympy import euler_equations
 
 from smarc_modelling.lib.gnc import *
 from smarc_modelling.lib.gnc_casadi import *
+from smarc_modelling.vehicles.sam_params import SAMParams
 
 
 class SolidStructure:
     """
-    Represents the Solid Structure (SS) of the SAM AUV.
+    Solid Structure (SS) of the SAM AUV: hull and everything that does not move.
 
     Attributes:
-        l_SS: Length of the solid structure (m).
-        d_SS: Diameter of the solid structure (m).
-        m_SS: Mass of the solid structure (kg).
-        p_CSsg_O: Vector from frame C to CG of SS expressed in O (m)
-        p_OSsg_O: Vector from CO to CG of SS expressed in O (m)
+        l_ss, d_ss: length and diameter used for the added-mass ellipsoid (m)
+        m_ss: mass (kg)
+        p_CSsg_O: frame C -> CG of SS, in O (m)
+        p_OSsg_O: CO -> CG of SS, in O (m)
     """
 
     def __init__(self, l_ss, d_ss, m_ss, p_CSsg_O, p_OC_O):
@@ -106,90 +105,71 @@ class SolidStructure:
 
 class VariableBuoyancySystem:
     """
-    VariableBuoyancySystem Class
-
-    Represents the Variable Buoyancy System (VBS) of the AUV.
+    Variable Buoyancy System (VBS).
 
     Parameters:
-        d_vbs (float): Diameter of the VBS (m).
-        l_vbs_l (float): Length of the VBS capsule (m).
-        p_CVbs_O: Vector from frame C to CG of VBS in CO (m)
-        p_OC_O: Vector from CO to C in CO
+        r_vbs: radius of the VBS chamber (m)
+        l_vbs_l: piston stroke (m)
+        p_CVbs_O: frame C -> VBS water CG, in O (m)
+        p_OC_O: CO -> frame C, in O (m)
+        x_vbs_dot_max: rate limit (%/s)
 
     Vectors follow Tedrake's monogram:
     https://manipulation.csail.mit.edu/pick.html#monogram
     """
 
-    def __init__(self, r_vbs, l_vbs_l, p_CVbs_O, p_OC_O, rho_w):
-        # Physical parameters
-        self.r_vbs = r_vbs  # Radius of VBS chamber (m)
-        self.l_vbs_l = l_vbs_l  # Length of VBS capsule (m)
+    def __init__(self, r_vbs, l_vbs_l, p_CVbs_O, p_OC_O, rho_w, x_vbs_dot_max):
+        self.r_vbs = r_vbs
+        self.l_vbs_l = l_vbs_l
         self.p_CVbs_O = p_CVbs_O
-        self.p_OVbs_O = (
-            p_OC_O + p_CVbs_O
-        )  # FIXME: Check this how it goes into the CG calculation of the VBS. It changes with x_vbs, so you might want to adjust it as well.
-        self.m_vbs = (
-            rho_w * np.pi * self.r_vbs**2 * self.l_vbs_l / 2
-        )  # Init the vbs with 50%
-
-        # Motion bounds
-        self.x_vbs_min = 0  # Minimum VBS position (m)
-        self.x_vbs_max = l_vbs_l  # Maximum VBS position (m)
-        self.x_vbs_dot_min = -7  # Maximum retraction speed (m/s)
-        self.x_vbs_dot_max = 7  # FIXME: This is an estimate. Need to adjust, since the speed is given in mm/s, but we control on percentages right now. Maximum extension speed (m/s)
+        # NOTE: the water CG is taken as fixed; it moves a little with x_vbs.
+        self.p_OVbs_O = p_OC_O + p_CVbs_O
+        self.m_vbs = rho_w * np.pi * self.r_vbs**2 * self.l_vbs_l / 2  # 50 % fill
+        self.x_vbs_min = 0
+        self.x_vbs_max = l_vbs_l
+        self.x_vbs_dot_max = x_vbs_dot_max
 
 
 class LongitudinalCenterOfGravityControl:
     """
-    Represents the Longitudinal Center of Gravity Control (LCG) of the SAM AUV.
+    Longitudinal Center of Gravity Control (LCG): a battery pack that slides
+    along x.
 
     Attributes:
-        l_lcg_l: Length of the LCG structure along the x-axis (m).
-        l_lcg_r: Maximum position of the LCG in the x-direction (m).
-        m_lcg: Mass of the LCG (kg).
-        h_lcg_dim: Height of the LCG structure (m).
-        p_OC_O: Vector from CO to C in CO
+        l_lcg_l: length of the battery pack (m)
+        l_lcg_r: travel (m)
+        m_lcg: moving mass (kg)
+        h_lcg_dim: pack height (m), for its own inertia
+        p_OLcgPos_O: CO -> pack CG at input 0, in O (m)
     """
 
-    def __init__(self, l_lcg_l, l_lcg_r, m_lcg, h_lcg_dim, p_OC_O):
-        # Physical parameters
-        self.l_lcg_l = l_lcg_l  # Length of LCG structure (m)
-        self.l_lcg_r = l_lcg_r  # Maximum x-direction position (m)
-        self.m_lcg = m_lcg  # Mass of LCG (kg)
-        self.h_lcg_dim = h_lcg_dim  # Height of LCG structure (m)
-        p_CLcgpos_O = ca.MX(
-            np.array([0.608 + self.l_lcg_l / 2, 0, 0.130])
-        )  # "Beginning" of the LCG in C frame. Mass moves from here
-        self.p_OLcgPos_O = (
-            ca.MX(p_OC_O) + p_CLcgpos_O
-        )  # Vector from CO to LCG position 0 in O
-
-        # Motion bounds
-        self.x_lcg_min = 0  # Minimum LCG position (m)
-        self.x_lcg_max = l_lcg_r  # Maximum LCG position (m)
-        self.x_lcg_dot_min = -0.1  # Maximum retraction speed (m/s)
-        self.x_lcg_dot_max = 15  # FIXME: This is an estimate. Need to adjust, since the speed is given in mm/s, but we control on percentages right now. Maximum extension speed (m/s)
+    def __init__(self, l_lcg_l, l_lcg_r, m_lcg, h_lcg_dim, p_CLcg0_O, p_OC_O, x_lcg_dot_max):
+        self.l_lcg_l = l_lcg_l
+        self.l_lcg_r = l_lcg_r
+        self.m_lcg = m_lcg
+        self.h_lcg_dim = h_lcg_dim
+        self.p_OLcgPos_O = ca.MX(p_OC_O) + ca.MX(p_CLcg0_O)
+        self.x_lcg_min = 0
+        self.x_lcg_max = l_lcg_r
+        self.x_lcg_dot_max = x_lcg_dot_max
 
 
 class Propellers:
     """
-    Represents the Propellers (TP) of the SAM AUV.
+    Propellers (TP).
 
     Attributes:
-        n_p: Number of propellers.
-        r_t_p_sh: List of each propeller location on thruster shaft (np.array) relative to the thruster frame (m).
+        n_p: number of propellers
+        r_t_p_sh: frame C -> propeller i, in the thruster frame T (m)
     """
 
-    def __init__(self, n_p, r_t_p_sh):
-        # Physical parameters
-        self.n_p = n_p  # Number of propellers
-        self.r_t_p_sh = r_t_p_sh  # Shaft center locations list
-
-        # RPM bounds
-        self.rpm_min = np.zeros(n_p) - 1525  # Min RPM per propeller
-        self.rpm_max = np.zeros(n_p) + 1525  # Max RPM per propeller
-        self.rpm_dot_min = np.zeros(n_p) - 100  # Max deceleration (RPM/s)
-        self.rpm_dot_max = np.zeros(n_p) + 100  # Max acceleration (RPM/s)
+    def __init__(self, n_p, r_t_p_sh, rpm_max, rpm_dot_max):
+        self.n_p = n_p
+        self.r_t_p_sh = r_t_p_sh
+        self.rpm_min = np.zeros(n_p) - rpm_max
+        self.rpm_max = np.zeros(n_p) + rpm_max
+        self.rpm_dot_min = np.zeros(n_p) - rpm_dot_max
+        self.rpm_dot_max = np.zeros(n_p) + rpm_dot_max
 
 
 # Class Vehicle
@@ -198,10 +178,10 @@ class SAM_casadi:
     SAM_casadi()
         Integrates all subsystems of the Small and Affordable Maritime AUV.
 
-
     Attributes:
         eta: [x, y, z, q0, q1, q2, q3] - Position and quaternion orientation
         nu: [u, v, w, p, q, r] - Body-fixed linear and angular velocities
+        params: SAMParams, every numeric parameter (see sam_params.py)
 
     Vectors follow Tedrake's monogram:
     https://manipulation.csail.mit.edu/pick.html#monogram
@@ -212,25 +192,22 @@ class SAM_casadi:
         dt=0.02,
         V_current=0,
         beta_current=0,
+        params=None,
     ):
-        self.dt = dt  # Sim time step, necessary for evaluation of the actuator dynamics
+        self.dt = dt  # Sim time step, used by the actuator dynamics
+        self.params = params if params is not None else SAMParams()
+        geo = self.params.geometry
+        der = self.params.derived
+        idn = self.params.identified
+        num = self.params.numerics
 
-        # self.debug_sym = ca.Function()
-
-        # Some factors to make sim agree with real life data, these are eyeballed from sim vs gt data
-        # self.vbs_factor = 0.5 # How sensitive the vbs is
-        self.inertia_factor = 10  # Adjust how quickly we can change direction
-        # self.damping_factor = 60 # Adjust how much the damping affect acceleration high number = move less
-        # self.damping_rot = 5 # Adjust how much the damping affects the rotation high number = less rotation should be tuned on bag where we turn without any control inputs
-        # self.thruster_rot_strength = 1  # Just making the thruster a bit stronger for rotation
+        self.inertia_factor = der.inertia_factor
 
         # Constants
-        self.p_OC_O = ca.MX(
-            np.array([-0.75, 0, 0.06], float)
-        )  # Measurement frame C in CO (O)
+        self.p_OC_O = ca.MX(np.array(geo.p_OC_O, float))  # Frame C in CO (O)
         self.D2R = math.pi / 180  # Degrees to radians
-        self.rho_w = self.rho = 1026  # Water density (kg/m³)
-        self.g = 9.81  # Gravity acceleration (m/s²)
+        self.rho_w = self.rho = geo.rho_w
+        self.g = geo.g
 
         # Initialize Subsystems:
         self.init_vehicle()
@@ -253,19 +230,14 @@ class SAM_casadi:
         self.a = self.L / 2  # semi-axes
         self.b = self.diam / 2
 
-        self.p_OG_O = np.array([0.0, 0, 0.12], float)  # CG w.r.t. to the CO, we
-        # recalculate that in calculate_cg
-        self.p_OB_O = np.array([0.0, 0, 0], float)  # CB w.r.t. to the CO
+        self.p_OB_O = np.array(geo.p_OB_O, float)  # CB w.r.t. CO
 
-        # Rigid-body mass matrix expressed in CO
-        
-        #### Nacho: this can't be. We need this inputs from the latest state of the vehicle
+        # Buoyancy is fixed; it equals the weight at the neutral VBS setting.
         u_init = np.zeros(6)
-        u_init[0] = 50  # 72
-        u_init[1] = 50  # 75 #45
+        u_init[0] = idn.vbs_neutral
+        u_init[1] = 50
 
         self.x_vbs_init = self.calculate_vbs_position(u_init)
-        # Update actuators
         self.x_vbs = self.calculate_vbs_position(u_init)
         self.p_OLcg_O = self.calculate_lcg_position(u_init)
         self.vbs.m_vbs = self.rho_w * np.pi * self.vbs.r_vbs**2 * self.x_vbs_init
@@ -277,7 +249,7 @@ class SAM_casadi:
         self.Minv = np.zeros((6, 6))
 
         # Added moment of inertia in roll: A44 = r44 * Ix
-        self.r44 = 0.3
+        self.r44 = der.r44
 
         # Lamb's k-factors
         e = math.sqrt(1 - (self.b / self.a) ** 2)
@@ -293,104 +265,76 @@ class SAM_casadi:
         )
 
         # Weight and buoyancy
-        # NOTE: SAM is initialized with the VBS half filled alread.
         self.W = self.m * self.g
-        # Compute buoyancy based on the volume of the cylinder + hemispherical and conical frustum end caps
-        # self.r = 0.02
-        # self.Le = 0.1 
-        # self.B = self.rho_w * self.g * math.pi * (
-        #             (self.ss.d_ss/2)**2 * (self.ss.l_ss-0.1)
-        #             + (2/3) * (self.ss.d_ss/2)**3
-        #             + (self.Le/3) * ((self.ss.d_ss/2)**2 + (self.ss.d_ss/2)*self.r + self.r**2)
-        #         )
         self.B = self.W
-
-        # Damping matrix based on Bhat 2021
-        # Parameters from smarc_advanced_controllers mpc_inverted_pendulum...
 
         self.D = np.zeros((6, 6))
 
-        # NOTE: These need to be identified properly
-        # Damping coefficients
-        # self.Xuu = 1e-0 * 50 # default: 3 #100     # x-damping
-        # self.Yvv = 1e-1 * 50 # default: 50    # y-damping
-        # self.Zww = 1e1 * 150 # default: 50    # z-damping
-        # self.Kpp = 1e-1 * 40 # default: 40    # Roll damping
-        # self.Mqq = 1e-2 * 150 # default: 200    # Pitch damping
-        # self.Nrr = 1e1 * 150 # default: 10    # Yaw dampin
+        # Quadratic damping coefficients (identified group)
+        self.Xuu = idn.Xuu
+        self.Yvv = idn.Yvv
+        self.Zww = idn.Zww
+        self.Kpp = idn.Kpp
+        self.Mqq = idn.Mqq
+        self.Nrr = idn.Nrr
 
-        # Tuned for running MPC on SAM robustly.
-        # self.Xuu = 3 #100     # x-damping
-        # self.Yvv = 50    # y-damping
-        # self.Zww = 50    # z-damping
-        # self.Kpp = 40    # Roll damping
-        # self.Mqq = 200    # Pitch damping
-        # self.Nrr = 10    # Yaw damping
+        # Propeller coefficients (identified group)
+        self.D_prop = geo.D_prop
+        self.KT_0 = idn.KT_0
+        self.KQ_0 = idn.KQ_0
+        self.KT_max = idn.KT_max
+        self.KQ_max = idn.KQ_max
+        self.Ja_max = idn.Ja_max
+        self.fwd_prop_scaling = idn.fwd_prop_scaling
+        self.rev_prop_scaling = idn.rev_prop_scaling
 
-        # Modified for turbo turning
-        self.Xuu = 1e-0 * 50  # default: 3 #100     # x-damping
-        self.Yvv = 1e-1 * 20000  # default: 50    # y-damping
-        self.Zww = 1e1 * 150  # default: 50    # z-damping
-        self.Kpp = 1e-1 * 400  # default: 40    # Roll damping
-        self.Mqq = 1e-0 * 150  # default: 200    # Pitch damping
-        self.Nrr = 1e1 * 15  # default: 10    # Yaw dampin
-
-
-        # Center of effort -> where the thrust force acts?
-        self.x_cp = 0.1
-        self.y_cp = 0
-        self.z_cp = 0
-
-        # Propeller Coefficients
-        self.D_prop = 0.14
-        self.Va_coef = 0.944
-        self.KT_0 = 0.4566
-        self.KQ_0 = 0.0700
-        self.KT_max = 0.1798
-        self.KQ_max = 0.0312
-        self.Ja_max = 0.6632
-
-        self.gamma = (
-            100  # Scaling factor for numerical stability of quaternion differentiation
-        )
+        # Numerics
+        self.gamma = num.gamma  # quaternion normalisation gain
+        self.eps_M = num.eps_M
+        self.eps_abs = num.eps_abs
+        self.k_switch = num.k_switch
+        self.n_ref = num.n_ref
+        self.sharp = num.sharp
 
     def init_vehicle(self):
         """
-        Initialize all subsystems based on their respective parameters
-        Note: The 0.015 in the p_CSsg_0 are to move the CG a bit forward to
-        reflect the shift in the center of gravity better when moving the LCG.
+        Initialize all subsystems from self.params.
         """
+        geo = self.params.geometry
+        idn = self.params.identified
+
         self.ss = SolidStructure(
-            l_ss=1.5,
-            d_ss=0.19,
-            # m_ss=12.225-1,
-            # p_CSsg_O = np.array([0.74+0.05, 0, 0.06]),
-            # p_CSsg_O = np.array([0.74+0.0175, 0, 0.0]),
-            p_CSsg_O=np.array([0.74, 0, 0.0]),
-            m_ss=14.9,
-            # p_CSsg_O = np.array([0.74, 0, 0.06]),
+            l_ss=geo.l_ss,
+            d_ss=geo.d_ss,
+            m_ss=geo.m_ss,
+            p_CSsg_O=np.array(idn.p_CSsg_O, float),
             p_OC_O=self.p_OC_O,
         )
 
         self.vbs = VariableBuoyancySystem(
-            r_vbs=0.0425,
-            l_vbs_l=0.045,
-            p_CVbs_O=np.array([0.404, 0, 0.0125]),
+            r_vbs=geo.r_vbs,
+            l_vbs_l=geo.l_vbs,
+            p_CVbs_O=np.array(geo.p_CVbs_O, float),
             p_OC_O=self.p_OC_O,
             rho_w=self.rho_w,
+            x_vbs_dot_max=geo.vbs_dot_max,
         )
 
         self.lcg = LongitudinalCenterOfGravityControl(
-            l_lcg_l=0.223,
-            l_lcg_r=0.15,   # this is longer than in reality, but that allows for more pitch forward
-            # l_lcg_r=0.06,
-            m_lcg=2.6,
-            h_lcg_dim=0.08,
+            l_lcg_l=geo.l_lcg_l,
+            l_lcg_r=geo.l_lcg_r,
+            m_lcg=geo.m_lcg,
+            h_lcg_dim=geo.h_lcg_dim,
+            p_CLcg0_O=np.array([geo.x_CLcg0 + geo.l_lcg_l / 2, 0, geo.h_lcg]),
             p_OC_O=self.p_OC_O,
+            x_lcg_dot_max=geo.lcg_dot_max,
         )
 
         self.propellers = Propellers(
-            n_p=2, r_t_p_sh=[np.array([0.03, 0, 0]), np.array([0.04, 0, 0])]
+            n_p=geo.n_p,
+            r_t_p_sh=[np.array(r, float) for r in geo.p_CTp_T],
+            rpm_max=geo.rpm_max,
+            rpm_dot_max=geo.rpm_dot_max,
         )
 
     def dynamics(self, export=False):
@@ -428,7 +372,7 @@ class SAM_casadi:
             self.calculate_tau(u)
 
             rhs = self.tau - self.C @ self.nu_r - self.D @ self.nu_r - self.g_vec
-            epsM = 1e-10
+            epsM = self.eps_M
             nu_dot = ca.solve(self.M + epsM * ca.DM.eye(6), rhs)
 
             u_dot = self.actuator_dynamics(u, u_ref_sym)
@@ -471,7 +415,7 @@ class SAM_casadi:
                 - ca.mtimes(self.D, self.nu_r)
                 - self.g_vec
             )
-            epsM = 1e-10  # tiny Tikhonov ridge for IRK robustness
+            epsM = self.eps_M  # tiny Tikhonov ridge for IRK robustness
             nu_dot = ca.solve(self.M + epsM * ca.DM.eye(6), rhs)
             eta_dot = self.eta_dynamics(eta, nu)
             x_dot = ca.vertcat(eta_dot, nu_dot)
@@ -677,7 +621,8 @@ class SAM_casadi:
             self.Nrr * ar,
         )
 
-    def abs_smooth(self, x, eps=1e-9):
+    def abs_smooth(self, x, eps=None):
+        eps = self.eps_abs if eps is None else eps
         return ca.sqrt(x * x + eps)
 
     def calculate_g(self):
@@ -719,8 +664,8 @@ class SAM_casadi:
         n_rps = n_rpm / 60.0
         rho = self.rho
         D = self.D_prop
-        rev_prop_scaling = 10  # arbitrary scaling factor when moving backwards
-        fwd_prop_scaling = 5  # arbitrary scaling factor when moving backwards
+        rev_prop_scaling = self.rev_prop_scaling  # identified, see sam_params
+        fwd_prop_scaling = self.fwd_prop_scaling  # identified, see sam_params
 
         tau_prop = ca.MX.zeros(6)
 
@@ -728,10 +673,9 @@ class SAM_casadi:
         v_rel_b = self.nu_r[0:3]
         t_b = C_T2C @ ca.vertcat(1, 0, 0)  # thruster axis in body
         Va_ax = ca.dot(t_b, v_rel_b)  # signed axial inflow
-        Va_abs = ca.sqrt(Va_ax * Va_ax + 1e-9)  # smooth |Va|
-        n0_rps = 3.0
-        n_ref = 5.0
-        sharp = 8.0
+        Va_abs = self.abs_smooth(Va_ax)  # smooth |Va|
+        n_ref = self.n_ref
+        sharp = self.sharp
 
         use_Va = True
 
@@ -786,9 +730,10 @@ class SAM_casadi:
 
         return tau_prop
 
-    def smooth_switch(self, z, k=100.0):
+    def smooth_switch(self, z, k=None):
         # ~0 for z<0 (reverse), ~1 for z>0 (forward), smooth at 0
         # keep k around 50–200; larger = sharper switch
+        k = self.k_switch if k is None else k
         return 0.5 * (1 + ca.tanh(k * z))
 
     def gate_n(self, n, n_ref=5.0, sharp=8.0):
