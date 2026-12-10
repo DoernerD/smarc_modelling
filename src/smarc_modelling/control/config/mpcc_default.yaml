@@ -176,9 +176,13 @@ completion:                           # COMPLETED after `debounce` ticks with al
 
 init:                                 # first solve of a mission
   v_theta: 0.1                        # m/s, initial progress speed (state and warm start)
-  rpm_warm: 300.0                     # RPM in the warm start and the RPM estimator
+  rpm_warm: 300.0                     # RPM in the warm start (stages 1..N) and the kick
   delta_v_theta: 0.1                  # warm-start progress acceleration
   warmup_solves: 5
+  # Thrust ~ rpm*|rpm|: an all-zero RPM horizon is a stationary point of the
+  # solver. Below this |rpm| on every stage (and not near the end) the RPM
+  # guess of stages 1..N is reset to rpm_warm (controller_base.rpm_kick). 0 = off.
+  rpm_kick_below: 20.0
 
 recovery:                             # on solver failure
   light_solves: 3                     # extra SQP iterations on the current iterate

@@ -67,7 +67,7 @@ class NMPC:
     N_SBX = 4  # soft state bounds: x, y, z, surge
 
     def __init__(self, casadi_model, Ts, N_horizon, update_solver_settings, config=None, walls=None,
-                 limits=None):
+                 limits=None, control_period=None):
         """
         :param casadi_model: SAM_casadi instance (the controller's model)
         :param Ts: step (s); overrides config ocp.step
@@ -76,7 +76,10 @@ class NMPC:
         :param config: config dict (mpcc_config.load_config()); None = default file
         :param walls: platform tank walls {"x": [..], "y": [..], "z": [..]}
         :param limits: platform dict or {"limits": {"hull_half_length", "pitch_max_deg"}}
+        :param control_period: period of the one-step integrator that gives the
+            published command (s); None = Ts
         """
+        self.control_period = float(Ts if control_period is None else control_period)
         cfg = self._default_config() if config is None else config
         cfg = dict(cfg)
         cfg["ocp"] = dict(cfg["ocp"], horizon=int(N_horizon), step=float(Ts))
@@ -107,11 +110,12 @@ class NMPC:
         self._build_constraints()
         self._set_solver_options()
 
-        # One-step integrator of the same model (the controller's next-state prediction).
+        # One-step integrator of the same model (the controller's next-state
+        # prediction, one control period ahead).
         self.sim = AcadosSim()
         self.sim.model = self.model
         self.sim.parameter_values = np.zeros(self.n_params)
-        self.sim.solver_options.T = float(Ts)
+        self.sim.solver_options.T = self.control_period
         self.sim.solver_options.integrator_type = "ERK"
 
     # ---------------- formulation pieces shared by both modes ----------------
@@ -459,7 +463,8 @@ class NMPC:
         """Build directory, keyed by everything compiled into the solver."""
         with np.printoptions(precision=17, threshold=sys.maxsize, linewidth=10**6):
             params = repr(getattr(self._casadi_model, "params", ""))
-        key = mpcc_config.build_key(self.cfg, params + self.MODEL_NAME)
+        key = mpcc_config.build_key(self.cfg, params + self.MODEL_NAME
+                                    + (f"T{self.control_period!r}" if self.control_period != self.Ts else ""))
         return os.path.join(os.path.expanduser("~"), "acados_generated_code", f"mpcc_{key}")
 
     def setup(self):

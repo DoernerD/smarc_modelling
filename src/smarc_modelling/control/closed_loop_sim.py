@@ -63,6 +63,8 @@ DEFAULT_PLATFORM = os.path.expanduser(
 TANK_WALLS = {"x": [0.0, 9.0], "y": [-2.5, 2.5], "z": [0.0, 3.0]}
 # Unity spawn in the KTH tank (both 2026-12-10 runs started at x = 1.24, y = 0).
 DEFAULT_START = [1.24, 0.0, 0.36, 0.0]  # x, y, z, yaw_deg
+# Area-turn default start: mid-tank at 1.5 m, heading along the tank.
+AREA_START = [4.5, 0.0, 1.5, 0.0]
 ACT_KEYS = ["vbs", "lcg", "stern", "rudder", "rpm1", "rpm2"]
 
 
@@ -209,7 +211,9 @@ def run(spec):
 
     name = spec.get("name", "run")
     path_name = str(spec.get("path", "360"))
-    cfg = load_config(spec.get("config"), spec.get("overrides") or [])
+    cfg = load_config(spec.get("config"), spec.get("overrides") or [], kind=spec.get("mode"))
+    if cfg.get("mode") == "area_turn":
+        return run_area(spec, cfg)
     platform = load_platform(spec.get("platform", DEFAULT_PLATFORM))
     walls = platform["walls"]
     interp = tuple(spec.get("interp") or PATH_INTERP.get(path_name, ("cubic", "cubic", "cubic")))
@@ -233,7 +237,7 @@ def run(spec):
     ctrl.set_path(path)
 
     plant = make_plant(spec)
-    sx, sy, sz, syaw = spec.get("start", DEFAULT_START)
+    sx, sy, sz, syaw = spec.get("start") or DEFAULT_START
     plant.reset(sx, sy, sz, syaw)
 
     trace_f = open(os.path.join(out, "trace.csv"), "w", newline="")
@@ -282,6 +286,189 @@ def run(spec):
     if spec.get("plot", True):
         plot(P, cols, ctrl, summary, os.path.join(out, "plot.png"))
     return summary
+
+
+def run_area(spec, cfg):
+    """Area-turn run (mode area_turn): same plant and output files as run()."""
+    from smarc_modelling.control.area_turn_controller import AreaTurnController
+    from smarc_modelling.control.mpcc_controller import TRACE_HEADER
+    name = spec.get("name", "area_turn")
+    platform = load_platform(spec.get("platform", DEFAULT_PLATFORM))
+    walls = platform["walls"]
+    rate = float(spec.get("rate", 0.1))
+    timeout = float(spec.get("timeout", 300.0))
+    out = spec.get("out") or os.path.join(os.path.expanduser("~/dev/traces/pysim"),
+                                          f"{name}_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}")
+    os.makedirs(out, exist_ok=True)
+    t_wall0 = time.time()
+    logs = []
+    ctrl = AreaTurnController(cfg, walls=walls, limits=platform, rate=rate, model_params=spec.get("model_set"),
+                              log=lambda lvl, msg: logs.append((lvl, msg)) if lvl == "warn" else None)
+    t_setup = time.time() - t_wall0
+    fail_windows = [tuple(w) for w in (spec.get("fail_windows") or [])]
+    if fail_windows:
+        ctrl.fail_injector = lambda tick: any(a <= (tick - 1) * rate < b for a, b in fail_windows)
+    plant = make_plant(spec)
+    sx, sy, sz, syaw = spec.get("start") or AREA_START
+    plant.reset(sx, sy, sz, syaw)
+    if spec.get("settle_actuators", True):
+        # Start from trim: VBS and LCG at the neutral holds, not at a step.
+        plant.act.update(vbs=50.0, lcg=50.0)
+    rows, statuses, solve_times, completed, t = [], [], [], False, 0.0
+    trace_f = open(os.path.join(out, "trace.csv"), "w", newline="")
+    tw = csv.writer(trace_f)
+    tw.writerow(TRACE_HEADER)
+    t_loop0 = time.time()
+    while t < timeout:
+        x13 = plant.x.copy()
+        res = ctrl.step(x13, plant.feedback("vbs"), plant.feedback("lcg"), trace_time=lambda: (t, t_wall0 + t))
+        cmd = res.command
+        statuses.append(res.status)
+        solve_times.append(res.solve_time)
+        if res.trace_row is not None:
+            tw.writerow(res.trace_row)
+        roll, pitch, yaw = euler_deg(x13[3:7])
+        rows.append([t] + list(x13) + [roll, pitch, yaw] + [plant.act[k] for k in ACT_KEYS]
+                    + [float(cmd[k]) for k in ACT_KEYS] + [math.degrees(ctrl.turned), res.status, int(res.neutral)])
+        if res.completed:
+            completed = True
+            break
+        plant.advance(cmd, rate)
+        t += rate
+    trace_f.close()
+    t_run = time.time() - t_loop0
+    cols = (["t", "x", "y", "z", "qw", "qx", "qy", "qz", "u", "v", "w", "p", "q", "r",
+             "roll_deg", "pitch_deg", "yaw_deg"] + [f"act_{k}" for k in ACT_KEYS]
+            + [f"cmd_{k}" for k in ACT_KEYS] + ["turned_deg", "status", "neutral"])
+    P = np.array(rows)
+    with open(os.path.join(out, "plant.csv"), "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(cols)
+        w.writerows(P.tolist())
+    summary = summarize_area(P, cols, ctrl, completed, statuses, solve_times, rate, walls)
+    summary.update(name=name, mode="area_turn", plant=spec.get("plant", "physical"),
+                   model_set=spec.get("model_set") or "default", plant_set=spec.get("plant_set") or "default",
+                   config=spec.get("config"), overrides=list(spec.get("overrides") or []),
+                   start=list(spec.get("start") or AREA_START), walls=walls,
+                   fail_windows=[list(w) for w in fail_windows], warnings=len(logs),
+                   wall_time_s=round(t_run, 1), setup_time_s=round(t_setup, 1), out=out)
+    with open(os.path.join(out, "summary.json"), "w") as f:
+        json.dump(summary, f, indent=1)
+    if spec.get("plot", True):
+        plot_area(P, cols, ctrl, summary, os.path.join(out, "plot.png"))
+    return summary
+
+
+def body_points_xy(P, c, L):
+    q = P[:, [c["qw"], c["qx"], c["qy"], c["qz"]]]
+    fx = 1 - 2 * (q[:, 2] ** 2 + q[:, 3] ** 2)
+    fy = 2 * (q[:, 1] * q[:, 2] + q[:, 0] * q[:, 3])
+    fz = 2 * (q[:, 1] * q[:, 3] - q[:, 0] * q[:, 2])
+    f = np.column_stack((fx, fy, fz))
+    pos = P[:, [c["x"], c["y"], c["z"]]]
+    return pos + L * f, pos - L * f
+
+
+def summarize_area(P, cols, ctrl, completed, statuses, solve_times, rate, walls):
+    c = {k: i for i, k in enumerate(cols)}
+    L = ctrl.nmpc.limits["hull_half_length"]
+    nose, tail = body_points_xy(P, c, L)
+    cen = ctrl.centre
+    r_n = np.linalg.norm(nose[:, :2] - cen, axis=1)
+    r_t = np.linalg.norm(tail[:, :2] - cen, axis=1)
+    R = float(ctrl.cfg["area"]["radius"])
+    wall = np.minimum.reduce([np.minimum(p[:, 0] - walls["x"][0], walls["x"][1] - p[:, 0]) for p in (nose, tail)]
+                             + [np.minimum(p[:, 1] - walls["y"][0], walls["y"][1] - p[:, 1]) for p in (nose, tail)]
+                             + [walls["z"][1] - p[:, 2] for p in (nose, tail)])
+    speed = np.linalg.norm(P[:, [c["u"], c["v"], c["w"]]], axis=1)
+    rpm = P[:, c["cmd_rpm1"]]
+    sgn = np.sign(rpm[np.abs(rpm) > 20.0])
+    reversals = int(np.sum(sgn[1:] != sgn[:-1])) if sgn.size else 0
+    dz = P[:, c["z"]] - ctrl.z_ref
+    st = np.array(statuses)
+    stime = np.array(solve_times)
+    t_done = float(P[-1, c["t"]]) if completed else None
+    return dict(
+        completed=bool(completed), time_s=round(float(P[-1, c["t"]]), 1),
+        time_to_complete_s=t_done and round(t_done, 1),
+        turned_deg=round(float(P[-1, c["turned_deg"]]), 1),
+        area_radius_m=R, clearance_m=float(ctrl.cfg["area"]["clearance"]),
+        swept_radius_m=round(float(max(r_n.max(), r_t.max())), 3),
+        min_clear_area_m=round(float(R - max(r_n.max(), r_t.max())), 3),
+        min_clear_walls_m=round(float(wall.min()), 3),
+        max_speed_ms=round(float(speed.max()), 3),
+        depth_dev_max_m=round(float(np.abs(dz).max()), 3),
+        depth_dev_rms_m=round(float(np.sqrt(np.mean(dz ** 2))), 3),
+        pitch_range_deg=[round(float(P[:, c["pitch_deg"]].min()), 1), round(float(P[:, c["pitch_deg"]].max()), 1)],
+        thrust_reversals=reversals,
+        frac_reverse=round(float(np.mean(P[:, c["u"]] < -0.02)), 3),
+        solver_fail_frac=round(float(np.mean(st != 0)), 4),
+        neutral_frac=round(float(np.mean(P[:, c["neutral"]])), 4),
+        solve_time_p95_ms=round(1000 * float(np.percentile(stime, 95)), 1),
+        solve_time_max_ms=round(1000 * float(stime.max()), 1),
+        frac_solve_over_period=round(float(np.mean(stime > rate)), 4),
+        ocp=dict(horizon=int(ctrl.cfg["ocp"]["horizon"]), step=float(ctrl.cfg["ocp"]["step"])),
+        ticks=len(P),
+    )
+
+
+def plot_area(P, cols, ctrl, summary, fname):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    c = {k: i for i, k in enumerate(cols)}
+    t = P[:, c["t"]]
+    L = ctrl.nmpc.limits["hull_half_length"]
+    nose, tail = body_points_xy(P, c, L)
+    cen, R = ctrl.centre, float(ctrl.cfg["area"]["radius"])
+    fig = plt.figure(figsize=(14, 10), layout="constrained")
+    gs = fig.add_gridspec(3, 2)
+    ax = fig.add_subplot(gs[0:2, 0])
+    th = np.linspace(0, 2 * np.pi, 200)
+    ax.plot(cen[1] + R * np.sin(th), cen[0] + R * np.cos(th), "k", lw=1, label=f"area r={R}")
+    rin = R - float(ctrl.cfg["area"]["clearance"])
+    ax.plot(cen[1] + rin * np.sin(th), cen[0] + rin * np.cos(th), "k:", lw=0.8, label="area - clearance")
+    for i in range(0, len(P), max(1, len(P) // 60)):
+        ax.plot([tail[i, 1], nose[i, 1]], [tail[i, 0], nose[i, 0]], color=plt.cm.viridis(i / len(P)), lw=1)
+        ax.plot(nose[i, 1], nose[i, 0], ".", color=plt.cm.viridis(i / len(P)), ms=3)
+    ax.plot(P[:, c["y"]], P[:, c["x"]], color="C3", lw=0.8, label="centre")
+    W = summary["walls"]
+    ax.plot([W["y"][0], W["y"][1], W["y"][1], W["y"][0], W["y"][0]],
+            [W["x"][0], W["x"][0], W["x"][1], W["x"][1], W["x"][0]], color="0.5", lw=0.8, label="walls")
+    ax.set_xlim(cen[1] - R - 0.5, cen[1] + R + 0.5)
+    ax.set_ylim(cen[0] - R - 0.5, cen[0] + R + 0.5)
+    ax.set_aspect("equal")
+    ax.set_xlabel("y (m)")
+    ax.set_ylabel("x (m)")
+    ax.set_title("Top view: hull (tail-nose, dot = nose), colour = time")
+    ax.legend(loc="upper right", fontsize=7, frameon=False)
+    ax = fig.add_subplot(gs[0, 1])
+    ax.plot(t, P[:, c["turned_deg"]], label="heading change done")
+    ax.axhline(summary["turned_deg"] * 0 + float(ctrl.cfg["area"]["heading_change_deg"]), color="k", lw=0.5)
+    ax.set_ylabel("deg")
+    ax.legend(frameon=False, fontsize=8)
+    ax = fig.add_subplot(gs[1, 1])
+    ax.plot(t, P[:, c["z"]], label="z")
+    ax.plot(t, P[:, c["pitch_deg"]] / 100, label="pitch/100 (deg)")
+    ax.plot(t, P[:, c["u"]], label="u (m/s)")
+    ax.axhline(ctrl.z_ref, color="k", lw=0.5)
+    ax.legend(frameon=False, fontsize=8)
+    ax = fig.add_subplot(gs[2, 0])
+    ax.plot(t, P[:, c["cmd_rpm1"]], label="rpm1 cmd")
+    ax.plot(t, P[:, c["act_rudder"]] * 1000, label="rudder x1000 (rad)")
+    ax.plot(t, P[:, c["act_stern"]] * 1000, label="stern x1000 (rad)")
+    ax.legend(frameon=False, fontsize=8)
+    ax.set_xlabel("t (s)")
+    ax = fig.add_subplot(gs[2, 1])
+    ax.plot(t, P[:, c["act_vbs"]], label="VBS")
+    ax.plot(t, P[:, c["act_lcg"]], label="LCG")
+    ax.legend(frameon=False, fontsize=8)
+    ax.set_xlabel("t (s)")
+    fig.suptitle(f"{summary['name']}: R={R} m, completed={summary['completed']}, t={summary['time_s']} s, "
+                 f"swept r={summary['swept_radius_m']} m, turned={summary['turned_deg']} deg, "
+                 f"fails={summary['solver_fail_frac']:.1%}")
+    fig.savefig(fname, dpi=85)
+    plt.close(fig)
 
 
 def summarize(P, cols, ctrl, completed, statuses, solve_times, step):
@@ -404,11 +591,14 @@ def prebuild(specs):
     from smarc_modelling.vehicles.SAM_casadi import SAM_casadi
     from smarc_modelling.vehicles.sam_params import load_params
     seen = set()
+    from smarc_modelling.control.control import AreaTurnNMPC
     for sp in specs:
-        cfg = load_config(sp.get("config"), sp.get("overrides") or [])
+        cfg = load_config(sp.get("config"), sp.get("overrides") or [], kind=sp.get("mode"))
         plat = load_platform(sp.get("platform", DEFAULT_PLATFORM))
-        n = NMPC(SAM_casadi(dt=cfg["ocp"]["step"], params=load_params(sp.get("model_set"))), cfg["ocp"]["step"],
-                 cfg["ocp"]["horizon"], False, config=cfg, walls=plat["walls"], limits=plat)
+        cls = AreaTurnNMPC if cfg.get("mode") == "area_turn" else NMPC
+        n = cls(SAM_casadi(dt=cfg["ocp"]["step"], params=load_params(sp.get("model_set"))), cfg["ocp"]["step"],
+                 cfg["ocp"]["horizon"], False, config=cfg, walls=plat["walls"], limits=plat,
+                 control_period=float(sp.get("rate", 0.1)))
         d = n.export_dir()
         if d not in seen:
             seen.add(d)
@@ -422,9 +612,28 @@ SUMMARY_COLS = ["name", "completed", "time_s", "progress", "end_dist_m", "max_cr
                 "solver_fail_frac", "neutral_frac", "longest_stall_s", "wall_time_s"]
 
 
+AREA_COLS = ["name", "plant", "area_radius_m", "completed", "time_to_complete_s", "turned_deg", "swept_radius_m",
+             "min_clear_area_m", "min_clear_walls_m", "max_speed_ms", "depth_dev_max_m", "pitch_range_deg",
+             "thrust_reversals", "solver_fail_frac", "solve_time_p95_ms", "solve_time_max_ms", "wall_time_s"]
+
+
+def area_table(summaries):
+    lines = ["| " + " | ".join(AREA_COLS) + " |", "|" + "---|" * len(AREA_COLS)]
+    for s in summaries:
+        if "error" in s:
+            lines.append(f"| {s['name']} | ERROR: {s['error']} |")
+            continue
+        lines.append("| " + " | ".join(str(s.get(k)) for k in AREA_COLS) + " |")
+    return "\n".join(lines)
+
+
 def table(summaries):
     lines = ["| " + " | ".join(SUMMARY_COLS + ["at limit (vbs/lcg/stern/rudder/rpm1/rpm2)"]) + " |",
              "|" + "---|" * (len(SUMMARY_COLS) + 1)]
+    area = [x for x in summaries if x.get("mode") == "area_turn"]
+    if area:
+        rest = [x for x in summaries if x.get("mode") != "area_turn"]
+        return area_table(area) + ("\n\n" + table(rest) if rest else "")
     for s in summaries:
         if "error" in s:
             lines.append(f"| {s['name']} | ERROR: {s['error']} |")
@@ -437,6 +646,7 @@ def table(summaries):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--path", default="360", help=f"{', '.join(PATHS)} or a CSV file (x,y,z,q0..q3,...)")
+    ap.add_argument("--mode", default=None, help="path (default) | area_turn (or a config file with mode:)")
     ap.add_argument("--name", default=None)
     ap.add_argument("--config", default=None, help="MPCC config file merged over the default")
     ap.add_argument("-o", "--override", action="append", default=[], help="config override a.b.c=value")
@@ -447,7 +657,7 @@ def main(argv=None):
     ap.add_argument("--plant-set", default=None, help="plant parameter set: default | sim | FILE")
     ap.add_argument("--plant", default="physical", help="physical (SAM_casadi) | unity (unity_plant.py)")
     ap.add_argument("--fail", default="", help="force solver failures in sim-time windows, e.g. 10:13,20:20.5")
-    ap.add_argument("--start", type=float, nargs=4, default=DEFAULT_START, metavar=("X", "Y", "Z", "YAW_DEG"))
+    ap.add_argument("--start", type=float, nargs=4, default=None, metavar=("X", "Y", "Z", "YAW_DEG"))
     ap.add_argument("--timeout", type=float, default=370.0, help="sim seconds")
     ap.add_argument("--interp", nargs=3, default=None, metavar=("X", "Y", "Z"))
     ap.add_argument("--platform", default=DEFAULT_PLATFORM, help="platform file (for the tank walls)")
@@ -483,7 +693,8 @@ def main(argv=None):
         print(f"\n{root}")
         return 0
 
-    spec = dict(name=a.name or f"{a.path}", path=a.path, config=a.config, overrides=a.override,
+    spec = dict(name=a.name or (a.mode or f"{a.path}"), path=a.path, mode=a.mode, config=a.config,
+                overrides=a.override,
                 thrust_scale=a.thrust_scale, plant_params=a.plant_param, plant_dt=a.plant_dt,
                 model_set=a.model_set, plant_set=a.plant_set, plant=a.plant,
                 fail_windows=parse_windows(a.fail),

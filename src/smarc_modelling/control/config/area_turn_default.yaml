@@ -1,0 +1,127 @@
+# Area-turn mode: change heading by a given angle while the whole hull stays
+# inside a circle. Loaded with mpcc_config.load_config(path, kind="area_turn")
+# or any file with `mode: area_turn`; the ROS node takes it as mpcc_config.
+#
+# Formulation (control/control.py, AreaTurnNMPC): progress theta = heading
+# change done (rad); the heading reference is psi0 + direction * theta. The
+# solver may move forward and backward as it likes inside the area. No path
+# terms. Shares the model, the actuator handling, the platform limits, the
+# failure behaviour and the trace format with path following.
+#
+# [R] = needs a solver rebuild. Units: m, s, rad unless a key says _deg.
+mode: area_turn
+
+ocp:                                  # [R] whole section
+  horizon: 50                         # stages; prediction time = horizon * step (10 s)
+  step: 0.2                           # s; OCP stage length. The control period stays the
+                                      # controller's rate (0.1 s); the published command is
+                                      # the model state one control period ahead.
+  solver:
+    qp_solver: PARTIAL_CONDENSING_HPIPM
+    hpipm_mode: ROBUST
+    hessian_approx: GAUSS_NEWTON
+    integrator_type: ERK
+    sim_method_newton_iter: 2
+    nlp_solver_type: SQP_RTI
+    nlp_solver_max_iter: 1
+    tol: 1.0e-6
+    qp_tol: 1.0e-6
+    globalization: MERIT_BACKTRACKING
+    levenberg_marquardt: 1.0e-2
+  smooth_sign_eps: 1.0e-4             # regulariser of sign(cos_align) in the pitch residual
+  goal_dist_eps: 1.0e-4               # unused in this mode (kept: shared solver code)
+
+
+# The task. centre: null = the vehicle's position when the mode starts.
+area:
+  centre: null                        # [x, y] in the mocap frame
+  radius: 2.0                         # m; nose and tail stay inside radius - clearance
+  clearance: 0.2                      # m
+  heading_change_deg: 360.0
+  direction: 1                        # +1 starboard (yaw increasing), -1 port
+  depth: null                         # m; null = the depth when the mode starts
+  speed_max: 0.25                     # m/s, |(u, v, w)| (soft)
+  pitch_level_deg: 15.0               # "near level": soft |pitch| bound (the platform limit also applies)
+
+# Stage cost weights, residual order in AreaTurnNMPC.STAGE_KEYS.
+weights:
+  heading: 300.0                      # yaw error to psi_ref(theta)
+  progress_speed: 2000.0              # (v_theta - turn-rate target)^2, v_theta in rad/s
+  depth: 1500.0                       # z - depth
+  pitch: 1000.0                       # sin(pitch)
+  centre: 20.0                        # x, y offset from the centre (weak: keeps it central)
+  surge: 0.0
+  sway: 0.0
+  yaw_rate: 0.0
+  rudder_angle: 0.0
+  stern_angle: 50.0
+  terminal_heave: 50.0
+  terminal_scale: 1.0                 # terminal weights = stage weights * this
+
+rate_weights:
+  vbs: 5.0e-4
+  lcg: 2.0e-3
+  stern: 5.0e-1
+  rudder: 0.5
+  rpm1: 1.0e-6
+  rpm2: 1.0e-6
+  delta_v_theta: 10.0
+
+bounds:
+  rate:
+    lagged_command: 1000.0            # %/s, VBS/LCG command slew when their lag is modelled
+    thrust_vector: 0.5                # rad/s
+    delta_v_theta: 0.2                # rad/s^2
+  surge: [-0.4, 0.4]                  # m/s, soft
+  vbs: [0.0, 100.0]
+  lcg: [0.0, 100.0]
+  thrust_vector_deg: 7.0
+  rpm: [-500.0, 450.0]
+  limits: body_points                 # nose and tail against the platform walls
+  body_points:
+    clearance: 0.3
+  position_box:                       # only used with limits: box | both
+    margin: 0.5
+    surface_z: -0.5
+    override: null
+
+slack:
+  pos_x: [1.0e3, 1.0e4]
+  pos_y: [1.0e3, 1.0e4]
+  pos_z: [1.0e3, 1.0e4]
+  surge: [1.0e3, 1.0e4]
+  rpm_deadzone: [200.0, 20.0]
+  pitch: [1.0e3, 1.0e4]
+  body: [1.0e3, 1.0e4]                # per m
+  area: [1.0e3, 1.0e4]                # per m^2 (squared distance from the centre)
+  speed: [1.0e3, 1.0e4]               # per m^2/s^2
+
+addons:
+  rpm_deadzone: {enabled: false, rpm: 50.0}   # rpm [R]
+  pitch_limit: {enabled: true}                # the platform's limits.pitch_max_deg
+
+progress:
+  turn_rate_target_deg: 6.0           # deg/s, progress-speed target
+  turn_rate_max_deg: 15.0             # deg/s, v_theta bound
+  ramp_deg: 30.0                      # target ramps to 0 over the last ramp_deg
+
+completion:                           # COMPLETED after `debounce` ticks with all of:
+  heading_tol_deg: 5.0                # |heading change done - heading_change_deg|
+  yaw_rate_deg: 2.0                   # |r| below
+  speed: 0.1                          # |(u, v, w)| below
+  debounce: 3
+
+init:
+  v_theta_deg: 2.0                    # initial progress speed
+  rpm_warm: 300.0                     # RPM in the warm start (stages 1..N) and the kick
+  warmup_solves: 5
+  rpm_kick_below: 20.0                # rpm; see controller_base.rpm_kick (0 = off)
+
+recovery:
+  light_solves: 3
+  heavy_solves: 5
+
+failure:
+  neutral: {vbs: 0.0, lcg: 50.0, stern: 0.0, rudder: 0.0, rpm1: 0.0, rpm2: 0.0}
+  resume_successes: 3
+  resume_solves_per_tick: 2

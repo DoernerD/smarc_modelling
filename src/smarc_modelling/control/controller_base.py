@@ -67,7 +67,7 @@ class ControllerBase:
         self.N_horizon = int(cfg["ocp"]["horizon"])
         self.mpc_rate = float(cfg["ocp"]["step"])
         self.nmpc = self.nmpc_class(sam, self.mpc_rate, self.N_horizon, update_solver_settings=build,
-                                    config=cfg, walls=walls, limits=limits)
+                                    config=cfg, walls=walls, limits=limits, control_period=rate)
         self.nx = self.nmpc.nx
         self.nu = self.nmpc.nu
         self.simU = np.zeros(self.nu)
@@ -155,6 +155,25 @@ class ControllerBase:
     def reseed(self, x_current):
         """Mode-specific: reset the solver and seed every stage from the measured state."""
         raise NotImplementedError
+
+    def rpm_kick(self, needed=True):
+        """Thrust goes with rpm*|rpm| in the model, so a horizon whose RPM is
+        zero everywhere has zero thrust gradient: a stationary point the SQP
+        cannot leave (seen: vehicle at rest with rpm 0 for the rest of a run).
+        When the previous solution's RPM is below init.rpm_kick_below on every
+        stage and the task is not done, seed stages 1..N with init.rpm_warm."""
+        kick = self.cfg["init"].get("rpm_kick_below", 0.0)
+        if not needed or not kick or not self.pred_mpc:
+            return False
+        if max(max(abs(x[17]), abs(x[18])) for x in self.pred_mpc) >= kick:
+            return False
+        rpm = float(self.cfg["init"]["rpm_warm"])
+        for k in range(1, self.N_horizon + 1):
+            xk = self.ocp_solver.get(k, "x")
+            xk[17] = xk[18] = rpm
+            self.ocp_solver.set(k, "x", xk)
+        self.kicks = getattr(self, "kicks", 0) + 1
+        return True
 
     def solve_with_failure_handling(self, x_current, set_x0):
         """Run this tick's solves. Returns (status, publish_ok)."""

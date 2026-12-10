@@ -249,6 +249,8 @@ class MPCCController(ControllerBase):
             self.ocp_solver.set(0, "ubx", x_current)
         set_x0()
 
+        near_end = self.theta_total > 0 and self.theta >= self.theta_total - cfg["completion"]["near_end"]
+        self.rpm_kick(needed=self.ref_is_traj and not near_end)
         start_time = self.now()
         status, ok = self.solve_with_failure_handling(x_current, set_x0)
         end_time = self.now()
