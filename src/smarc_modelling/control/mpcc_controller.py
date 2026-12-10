@@ -2,22 +2,22 @@
 
 The logic of sam_diving_controller's DiveControllerMPC: reference and tangent
 construction, path projection, solver parameters and targets, the solve and
-its recovery, the progress update, the completion check and the actuator
-state estimators. The ROS node wraps it (message conversion, platform signs,
-publishing); the Python closed-loop simulation (closed_loop_sim.py) drives it
-directly.
+its failure handling (controller_base), the progress update, the completion
+check and the actuator state handed to the solver. The ROS node wraps it
+(message conversion, platform signs, publishing); the Python closed-loop
+simulation (closed_loop_sim.py) drives it directly.
 
 Conventions: state in the mocap frame, z down, body FRD (the model's).
 Commands and feedback in model convention; platform signs are applied by the
 caller.
 
-    ctrl = MPCCController(cfg, walls=platform_walls)
+    ctrl = MPCCController(cfg, walls=platform_walls, limits=platform)
     ctrl.set_path(waypoints)                 # (N, >=3) x, y, z [, qw, qx, qy, qz, ...]
     out = ctrl.step(x13, vbs_fb, lcg_fb)     # x13 = [x y z qw qx qy qz u v w p q r]
-    out.command                              # dict or None (= set actuators neutral)
+    out.command                              # what to publish (model convention, clipped);
+                                             # cfg.failure.neutral on a failed tick
 """
 
-import time
 from dataclasses import dataclass, field
 from typing import Callable, Optional
 
@@ -27,21 +27,14 @@ from scipy.optimize import minimize_scalar
 from scipy.spatial.transform import Rotation as R
 
 from smarc_modelling.control.control import NMPC
+from smarc_modelling.control.controller_base import (
+    ACADOS_STATUS, ACT_KEYS, ACTIVE, COMMON_TRACE_COLS, RESUMING, ControllerBase)
 from smarc_modelling.control.mpcc_config import load_config
-from smarc_modelling.vehicles.SAM_casadi import SAM_casadi
-from smarc_modelling.vehicles.sam_params import load_params
-
-ACADOS_STATUS = {
-    0: "ACADOS_SUCCESS",
-    1: "ACADOS_NAN_DETECTED",
-    2: "ACADOS_MAXITER",
-    3: "ACADOS_MINSTEP",
-    4: "ACADOS_QP_FAILURE",
-    5: "ACADOS_READY",
-    6: "ACADOS_UNBOUNDED",
-}
 
 # Per-tick trace columns (same as the ROS controller's debug_trace_csv_path).
+# vbs, lcg: actuator feedback. stern, rudder, rpm1, rpm2: the solver's stage-0
+# actuator state. cmd_*: the solver's next command state (internal, before
+# clipping, also on failed ticks). pub_*: what was published.
 TRACE_HEADER = [
     "t", "wall_time",
     "status",
@@ -66,14 +59,15 @@ TRACE_HEADER = [
     "track_su_max", "track_su_stage",
     "theta_pred_minus_hat_max",
     "t_local_x", "t_local_y", "t_local_z",
-]
+] + COMMON_TRACE_COLS
 
 
 @dataclass
 class StepResult:
-    command: Optional[dict]          # model convention; None = set actuators neutral
-    status: int = -1                 # acados status after recovery (-1: no solve)
-    mpc_solution: Optional[np.ndarray] = None  # integrator next state (21)
+    command: Optional[dict]          # what to publish, model convention, clipped (neutral on failure)
+    status: int = -1                 # acados status of the tick's last solve (-1: no solve)
+    neutral: bool = False            # True: command is cfg.failure.neutral
+    mpc_solution: Optional[np.ndarray] = None  # integrator next state
     x_current: Optional[np.ndarray] = None
     completed: bool = False
     traj_idx: int = 0                # progress index for the action server
@@ -82,19 +76,19 @@ class StepResult:
     timings: dict = field(default_factory=dict)
     trace_row: Optional[list] = None  # when step(trace_time=...) is given
     debug: Optional[str] = None       # when step(debug=True) and the solve succeeded
+    ctrl_state: str = ACTIVE
 
 
-def _noop_log(level, msg):
-    pass
+class MPCCController(ControllerBase):
+    nmpc_class = NMPC
 
-
-class MPCCController:
     def __init__(self, cfg=None, walls=None, build=False, rate=0.1,
                  interpolators=("cubic", "cubic", "cubic"), ref_is_trajectory=True,
-                 log: Callable[[str, str], None] = None, model_params=None):
+                 log: Callable[[str, str], None] = None, model_params=None, limits=None):
         """
         :param cfg: MPCC config dict (mpcc_config.load_config()); None = default
-        :param walls: platform tank walls, for the position box
+        :param walls: platform tank walls, for the position limits
+        :param limits: platform dict (or {"limits": {...}}): hull half-length, pitch limit
         :param build: always regenerate and rebuild the solver
         :param rate: control period (s); the estimators and theta propagation use it
         :param interpolators: path interpolator per axis, "cubic" or "pchip"
@@ -103,42 +97,26 @@ class MPCCController:
         :param model_params: the model's parameter set: None or "default"
             (sam_params.py), "sim" (vehicles/params/sam_sim.yaml) or a file
         """
-        self.cfg = load_config() if cfg is None else cfg
-        cfg = self.cfg
-        self._dt = rate
-        self._log = log or _noop_log
+        cfg = load_config() if cfg is None else cfg
+        if limits is None and walls is not None:
+            limits = {"walls": walls}
+        ControllerBase.__init__(self, cfg, walls=walls, limits=limits, build=build, rate=rate, log=log,
+                                model_params=model_params)
         self.ref_is_traj = ref_is_trajectory
-        self._mpcc_x_interp, self._mpcc_y_interp, self._mpcc_z_interp = [
-            k.lower() for k in interpolators]
+        self._mpcc_x_interp, self._mpcc_y_interp, self._mpcc_z_interp = [k.lower() for k in interpolators]
         # Maps (stern, rudder) model angles to what the caller publishes; only
         # used for the trace's cmd_stern / cmd_rudder columns.
         self.tv_map = lambda stern, rudder: (stern, rudder)
 
-        self.pred_mpc = []
         self.traj_len = 0
         self.traj_index = 0
         self.trajectory = None
-
-        # Actuator state estimators (no feedback for these), model convention.
-        self.a_hat_stern = 0.0
-        self.a_hat_rudder = 0.0
-        self.rpm_hat_1 = 0.0
-        self.rpm_hat_2 = 0.0
 
         self._vel_stop_threshold = cfg["completion"]["speed"]
         self._final_pos_tolerance = cfg["completion"]["position"]
         self._completion_debounce_required = cfg["completion"]["debounce"]
         self._completion_debounce_count = 0
 
-        self.model_params = model_params or "default"
-        sam = SAM_casadi(dt=self._dt, params=load_params(model_params))
-        self.N_horizon = int(cfg["ocp"]["horizon"])
-        self.mpc_rate = float(cfg["ocp"]["step"])
-        self.nmpc = NMPC(sam, self.mpc_rate, self.N_horizon, update_solver_settings=build,
-                         config=cfg, walls=walls)
-        self.nx = self.nmpc.nx
-        self.nu = self.nmpc.nu
-        self.simU = np.zeros(self.nu)
         self.wp_array = np.zeros(self.nx + self.nu)
         self.ref = np.zeros((self.N_horizon, (self.nx + self.nu)))
         self._goal_pos = np.zeros(3)  # brake-funnel goal (see _update_goal_pos_from_arc_length)
@@ -161,26 +139,7 @@ class MPCCController:
         self.spl_eval_x = self.spl_eval_y = self.spl_eval_z = None
         self.n_eval = 100
 
-        self.ocp_solver, self.integrator = self.nmpc.setup()
-        self._initialized = False
-        self._once = set()
-
-    # ---- logging -------------------------------------------------------------
-
-    def _loginfo(self, s):
-        self._log("info", s)
-
-    def _logwarn(self, s):
-        self._log("warn", s)
-
-    def _loginfo_once(self, s):
-        self._log("info_once", s)
-
     # ---- inputs --------------------------------------------------------------
-
-    @property
-    def initialized(self):
-        return self._initialized
 
     def set_path(self, trajectory):
         """Load the path: (N, >=3) array, columns x, y, z [, qw, qx, qy, qz, u, v, w, p, q, r, ...]
@@ -188,15 +147,11 @@ class MPCCController:
         (the ROS controller has always behaved this way)."""
         if self._initialized:
             return
-        self.trajectory = np.array(trajectory, dtype=float)
+        self.trajectory = np.array(trajectory, dtype=float)[:, :13]
         self.traj_len = self.trajectory.shape[0]
-        n_phys = self.nmpc.N_PHYS_STATES
-        if self.trajectory.shape[1] < n_phys:
-            pad = np.zeros((self.traj_len, n_phys - self.trajectory.shape[1]))
+        if self.trajectory.shape[1] < 13:
+            pad = np.zeros((self.traj_len, 13 - self.trajectory.shape[1]))
             self.trajectory = np.concatenate((self.trajectory, pad), axis=1)
-        theta_col = np.zeros((self.traj_len, 1))
-        Uref = np.zeros((self.traj_len, self.nu))
-        self.trajectory = np.concatenate((self.trajectory, theta_col, Uref), axis=1)
         self._goal_pos = self.trajectory[-1, :3].copy()
         self._completion_debounce_count = 0
         self._compute_arc_lengths()
@@ -213,34 +168,52 @@ class MPCCController:
         self._goal_pos = np.array(pos, dtype=float)
 
     def get_state_array(self, x13, vbs, lcg, is_init_state=False):
-        """Augmented state (21): physical(13), VBS, LCG, estimated stern,
-        rudder, rpm1, rpm2, theta, v_theta."""
+        """Solver state: physical(13), actuator commands(6), theta, v_theta,
+        lagged actuator positions (see controller_base)."""
         x = np.zeros(self.nx)
         x[:13] = x13
-        x[13] = vbs
-        x[14] = lcg
-        x[15] = self.a_hat_stern
-        x[16] = self.a_hat_rudder
-        x[17] = self.rpm_hat_1
-        x[18] = self.rpm_hat_2
-        x[19] = self.theta
-        x[20] = self.v_theta
-        if is_init_state and not self.ref_is_traj:
-            x[17] = 1e-6
-            x[18] = 1e-6
+        self.fill_actuators(x, vbs, lcg)
+        x[self.nmpc.IDX_THETA] = self.theta
+        x[self.nmpc.IDX_VTHETA] = self.v_theta
         return x
 
     # ---- one control tick ----------------------------------------------------
+
+    def _apply_locks(self, x_current):
+        """Wall and depth locks: once armed, raise the centre box's lower x / z
+        bound toward `min`, at most `recover_speed` per second ahead of the
+        measured value (never asks for an impossible jump)."""
+        cfg = self.cfg
+        base = self.nmpc.box_lbx
+        changes = {}
+        for name, idx, attr in (("depth_lock", self.nmpc.IDX_Z_BOX, "_depth_locked"),
+                                ("wall_lock", self.nmpc.IDX_X_BOX, "_wall_locked")):
+            lk = cfg["addons"][name]
+            now = float(x_current[idx])
+            if lk["enabled"] and not getattr(self, attr) and now >= lk["threshold"]:
+                setattr(self, attr, True)
+                self._loginfo(f"{name} armed at {now:.2f} m (threshold={lk['threshold']}, min={lk['min']})")
+            if getattr(self, attr) and lk["enabled"]:
+                rec = float(lk.get("recover_speed", 0.0))
+                changes[idx] = [max(base[idx], min(lk["min"], now + k * self.mpc_rate * rec)
+                                    if rec > 0 else lk["min"]) for k in range(self.N_horizon + 1)]
+        if not changes:
+            return
+        for k in range(1, self.N_horizon + 1):
+            lbx = self.ocp_solver.constraints_get(k, "lbx")
+            for idx, vals in changes.items():
+                lbx[idx] = vals[k]
+            self.ocp_solver.constraints_set(k, "lbx", lbx)
 
     def step(self, x13, vbs, lcg, trace_time=None, debug=False):
         """One control tick. x13: [x y z qw qx qy qz u v w p q r] (mocap, FRD);
         vbs, lcg: feedback in model convention.
 
         trace_time: callable returning (t, wall_time) for the trace row; the
-        row is built after the solve and before the progress update, as the
-        ROS controller always wrote it. None = no trace row.
-        debug: also return the reference-vs-state text (successful solves)."""
-        t_loop_start = time.time()
+        row is built after the solve and before the progress update. None = no
+        trace row. debug: also return the reference-vs-state text."""
+        t_loop_start = self.now()
+        self.tick += 1
         cfg = self.cfg
         x13 = np.asarray(x13, dtype=float)
         self._x13 = x13
@@ -248,44 +221,20 @@ class MPCCController:
         if not self._initialized:
             self.initialize_mpc(x13, vbs, lcg)
 
-        x_current = self.get_state_array(x13, vbs, lcg, is_init_state=self._initialized)
-        start_ref_time = time.time()
+        x_current = self.get_state_array(x13, vbs, lcg)
+        start_ref_time = self.now()
         self.get_current_ref_array()
-        end_ref_time = time.time()
+        end_ref_time = self.now()
         np.set_printoptions(precision=3)
 
         if np.any(np.isnan(x_current)):
             nan_idx = np.where(np.isnan(x_current))[0]
-            self._logwarn(f"NaN in x_current at indices {nan_idx} — skipping solve")
-            return StepResult(command=None, x_current=x_current)
+            self._logwarn(f"NaN in x_current at indices {nan_idx} — publishing neutral")
+            self.record_published(self.neutral)
+            return StepResult(command=dict(self.neutral), neutral=True, x_current=x_current,
+                              ctrl_state=self.ctrl_state)
 
-        # Depth lock: once deep enough, raise the box z_min (no resurfacing).
-        dl = cfg["addons"]["depth_lock"]
-        z_now = x_current[2]
-        if dl["enabled"] and not self._depth_locked and z_now >= dl["threshold"]:
-            self._depth_locked = True
-            self._loginfo(f"Depth lock armed at z={z_now:.2f} m (threshold={dl['threshold']}, min={dl['min']})")
-        if self._depth_locked:
-            idx = self.nmpc.IDX_Z_BOX
-            for k in range(1, self.N_horizon + 1):
-                lbx = self.ocp_solver.constraints_get(k, "lbx")
-                if lbx[idx] < dl["min"]:
-                    lbx[idx] = dl["min"]
-                    self.ocp_solver.constraints_set(k, "lbx", lbx)
-
-        # Wall lock: once clear of the start wall, raise the box x_min.
-        wl = cfg["addons"]["wall_lock"]
-        x_now = x_current[0]
-        if wl["enabled"] and not self._wall_locked and x_now >= wl["threshold"]:
-            self._wall_locked = True
-            self._loginfo(f"Wall lock armed at x={x_now:.2f} m (threshold={wl['threshold']}, min={wl['min']})")
-        if self._wall_locked:
-            idx = self.nmpc.IDX_X_BOX
-            for k in range(1, self.N_horizon + 1):
-                lbx = self.ocp_solver.constraints_get(k, "lbx")
-                if lbx[idx] < wl["min"]:
-                    lbx[idx] = wl["min"]
-                    self.ocp_solver.constraints_set(k, "lbx", lbx)
+        self._apply_locks(x_current)
 
         # Parameters and progress-speed targets per stage.
         self._set_stage_params_and_yref()
@@ -295,98 +244,35 @@ class MPCCController:
         yref_e[4] = cfg["progress"]["terminal_v_theta"]
         self.ocp_solver.cost_set(self.N_horizon, "yref", yref_e)
 
-        self.ocp_solver.set(0, "lbx", x_current)
-        self.ocp_solver.set(0, "ubx", x_current)
+        def set_x0():
+            self.ocp_solver.set(0, "lbx", x_current)
+            self.ocp_solver.set(0, "ubx", x_current)
+        set_x0()
 
-        start_time = time.time()
-        status = self.ocp_solver.solve()
-        end_time = time.time()
+        start_time = self.now()
+        status, ok = self.solve_with_failure_handling(x_current, set_x0)
+        end_time = self.now()
 
-        if status != 0:
-            stat_name = ACADOS_STATUS.get(status, f"UNKNOWN({status})")
-            qnorm = np.linalg.norm(x_current[3:7])
-            self._logwarn(
-                f"Solver failed: {stat_name} | "
-                f"pos=({x_current[0]:.2f},{x_current[1]:.2f},{x_current[2]:.2f}) "
-                f"vel=({x_current[7]:.3f},{x_current[8]:.3f},{x_current[9]:.3f}) "
-                f"qnorm={qnorm:.4f} "
-                f"lcg={x_current[14]:.1f} vbs={x_current[13]:.1f} "
-                f"rpm=({x_current[17]:.0f},{x_current[18]:.0f}) "
-                f"stern={x_current[15]:.4f} rudder={x_current[16]:.4f} "
-                f"theta={self.theta:.2f}/{self.theta_total:.2f} "
-                f"v_theta={self.v_theta:.3f}"
-            )
-            # Light recovery: more SQP iterations on the current iterate.
-            for attempt in range(cfg["recovery"]["light_solves"]):
-                status = self.ocp_solver.solve()
-                if status == 0:
-                    self._loginfo(f"Light recovery after {attempt+1} extra iterations")
-                    break
-            # Heavy recovery: reset and re-seed at the current state.
-            if status != 0:
-                self._logwarn("Light recovery failed, performing full reset")
-                try:
-                    self.ocp_solver.reset()
-                except Exception:
-                    pass
-                for stg in range(self.N_horizon + 1):
-                    self.ocp_solver.set(stg, "x", x_current)
-                for stg in range(self.N_horizon):
-                    self.ocp_solver.set(stg, "u", np.zeros(self.nu))
-                self.ocp_solver.set(0, "lbx", x_current)
-                self.ocp_solver.set(0, "ubx", x_current)
-                for stg in range(self.N_horizon):
-                    self.ocp_solver.set(stg, "p", self._stage_params(stg))
-                self.ocp_solver.set(self.N_horizon, "p", p_terminal)
-                for attempt in range(cfg["recovery"]["heavy_solves"]):
-                    status = self.ocp_solver.solve()
-                    if status == 0:
-                        self._loginfo(f"Heavy recovery after {attempt+1} re-solves")
-                        break
-            end_time = time.time()
+        command, mpc_solution = self.command_from_solution(x_current)
+        neutral = (not ok) or command is None
+        published = dict(self.neutral) if neutral else command
+        simX = self.pred_mpc[0]
 
-        self.simU = self.ocp_solver.get(0, "u")
-        simX = self.ocp_solver.get(0, "x")
-        self.pred_mpc = [self.ocp_solver.get(j, "x") for j in range(self.N_horizon + 1)]
-
-        # Commanded actuator positions: the model's state one step ahead.
-        mpc_solution = self.integrator.simulate(x=x_current, u=self.simU)
-        if mpc_solution is None:
-            command = None
-        elif status != 0:
-            self._logwarn("Recovery failed — setting actuators neutral")
-            command = None
-        else:
-            rpm_lo, rpm_hi = cfg["bounds"]["rpm"]
-            command = {
-                "vbs": mpc_solution[13],
-                "lcg": mpc_solution[14],
-                "stern": mpc_solution[15],
-                "rudder": mpc_solution[16],
-                "rpm1": np.clip(mpc_solution[17], rpm_lo, rpm_hi),
-                "rpm2": np.clip(mpc_solution[18], rpm_lo, rpm_hi),
-            }
         dbg = None
-        if debug and command is not None:
+        if debug and not neutral:
             dbg = self.debug_text(x_current, mpc_solution=mpc_solution, solver_status=status)
         row = None
         if trace_time is not None:
             t_rel, now = trace_time()
-            row = self.trace_row(t_rel, now, x_current, mpc_solution, status, end_time - start_time)
+            row = self.trace_row(t_rel, now, x_current, mpc_solution, status, end_time - start_time,
+                                 vbs, lcg) + self.common_trace(x_current, published, neutral, vbs, lcg)
 
-        # Estimators: integrate the commanded rates (also after a failed solve).
-        u_k = self.ocp_solver.get(0, "u")
-        tv_clip = cfg["estimator"]["thrust_vector_clip"]
-        rpm_lo, rpm_hi = cfg["bounds"]["rpm"]
-        self.a_hat_stern = np.clip(self.a_hat_stern + self._dt * u_k[2], -tv_clip, tv_clip)
-        self.a_hat_rudder = np.clip(self.a_hat_rudder + self._dt * u_k[3], -tv_clip, tv_clip)
-        self.rpm_hat_1 = np.clip(self.rpm_hat_1 + self._dt * u_k[4], rpm_lo, rpm_hi)
-        self.rpm_hat_2 = np.clip(self.rpm_hat_2 + self._dt * u_k[5], rpm_lo, rpm_hi)
-        self.delta_v_theta = u_k[6]
+        self.record_published(published)
+        self.delta_v_theta = self.simU[6]
 
-        # Progress update (successful solves only).
-        start_theta_time = time.time()
-        if mpc_solution is not None and status == 0 and self.ref_is_traj and self.theta_total > 0:
+        # Progress update (published solves only).
+        start_theta_time = self.now()
+        if not neutral and self.ref_is_traj and self.theta_total > 0:
             p_now = x_current[:3]
             pj = cfg["progress"]["projection"]
             search_window = max(pj["window_min"], self.v_theta * self._dt * pj["window_ticks"])
@@ -396,13 +282,13 @@ class MPCCController:
                 self.theta = np.clip(max(theta_proj, theta_old), 0.0, self.theta_total)
             else:
                 self.theta = np.clip(theta_proj, 0.0, self.theta_total)
-            v_theta_solver = float(mpc_solution[self.nmpc.N_PHYS_STATES + 1])
+            v_theta_solver = float(mpc_solution[self.nmpc.IDX_VTHETA])
             if cfg["addons"]["progress_speed_floor"]["enabled"]:
                 self.v_theta = max(v_theta_solver, cfg["addons"]["progress_speed_floor"]["value"])
             else:
                 self.v_theta = v_theta_solver
-        end_theta_time = time.time()
-        theta_solver = float(self.ocp_solver.get(1, "x")[self.nmpc.N_PHYS_STATES])
+        end_theta_time = self.now()
+        theta_solver = float(self.ocp_solver.get(1, "x")[self.nmpc.IDX_THETA])
 
         # Completion: near the path end, slow and close to the last waypoint,
         # for `debounce` consecutive ticks.
@@ -432,10 +318,10 @@ class MPCCController:
         else:
             traj_idx = self.traj_index
 
-        t_loop = time.time() - t_loop_start
-        np.set_printoptions(precision=3)
-        s = f"\nNMPC INFO\n"
-        s += f"NMPC solver status: {status}\n"
+        t_loop = self.now() - t_loop_start
+        sol = mpc_solution if mpc_solution is not None else np.full(self.nx, np.nan)
+        s = "\nNMPC INFO\n"
+        s += f"NMPC solver status: {status} ({self.ctrl_state}{', NEUTRAL published' if neutral else ''})\n"
         s += f"MPC solve time: {end_time - start_time:.3f} s, \n"
         s += f"Ref loop time: {end_ref_time - start_ref_time:.3f} s\n"
         s += f"Theta loop time: {end_theta_time - start_theta_time:.3f} s\n"
@@ -445,39 +331,42 @@ class MPCCController:
         s += f"velocities: u: {x_current[7]:.3f}, v: {x_current[8]:.3f}, w: {x_current[9]:.3f}\n"
         s += f"refs: x: {self.ref[0, 0]:.3f}, y: {self.ref[0, 1]:.3f}, z: {self.ref[0, 2]:.3f}\n"
         s += (f"theta: {self.theta:.3f}/{self.theta_total:.3f} (solver: {theta_solver:.3f}), "
-              f"v_theta: {self.v_theta:.3f} (solver: {mpc_solution[self.nmpc.N_PHYS_STATES + 1]:.3f}), "
+              f"v_theta: {self.v_theta:.3f} (solver: {sol[self.nmpc.IDX_VTHETA]:.3f}), "
               f"delta_v_theta: {self.delta_v_theta:.3f}\n")
         tr = self._terminal_ref[:3]
         s += f"traj idx: {self.traj_index}/{self.traj_len}, term_ref: ({tr[0]:.2f}, {tr[1]:.2f}, {tr[2]:.2f})\n"
-        s += (f"u_vbs = {mpc_solution[13]:.3f}, u_lcg = {mpc_solution[14]:.3f} "
-              f"(state: vbs={x_current[13]:.1f}, lcg={x_current[14]:.1f})\n")
-        u_stern, u_rudder = self.tv_map(mpc_solution[15], mpc_solution[16])
-        s += f"MPC Output: u_stern = {u_stern:.3f} u_rudder = {u_rudder:.3f}\n"
-        s += f" u_rpm1 = {mpc_solution[17]:.3f} u_rpm2 = {mpc_solution[18]:.3f}\n"
+        s += (f"published: vbs={published['vbs']:.2f} lcg={published['lcg']:.2f} "
+              f"stern={published['stern']:.4f} rudder={published['rudder']:.4f} "
+              f"rpm=({published['rpm1']:.0f}, {published['rpm2']:.0f}) "
+              f"(feedback vbs={vbs:.1f}, lcg={lcg:.1f})\n")
 
         return StepResult(
-            command=command, status=status, mpc_solution=mpc_solution, x_current=x_current,
-            completed=completed, traj_idx=int(traj_idx), solve_time=end_time - start_time, info=s,
+            command=published, status=status, neutral=neutral, mpc_solution=mpc_solution,
+            x_current=x_current, completed=completed, traj_idx=int(traj_idx),
+            solve_time=end_time - start_time, info=s,
             timings=dict(ref=end_ref_time - start_ref_time, theta=end_theta_time - start_theta_time,
                          loop=t_loop),
-            trace_row=row, debug=dbg,
+            trace_row=row, debug=dbg, ctrl_state=self.ctrl_state,
         )
 
     # ---- solver inputs -------------------------------------------------------
+
+    def _hull(self):
+        return self.nmpc.limits["hull_half_length"]
 
     def _stage_params(self, stage):
         """Parameter vector of one stage (layout in control.NMPC)."""
         ref_row = self.ref[stage, :] if stage < self.ref.shape[0] else self.ref[-1, :]
         return np.r_[ref_row, self._goal_pos,
                      self.path_t_hat[stage], self.path_theta_hat[stage],
-                     self.path_t_local[stage]]
+                     self.path_t_local[stage], self._hull()]
 
     def _terminal_params(self, terminal_ref=None):
         if terminal_ref is None:
             terminal_ref = getattr(self, '_terminal_ref', self.ref[-1, :])
         return np.r_[terminal_ref, self._goal_pos,
                      self.path_t_hat[-1], self.path_theta_hat[-1],
-                     self._terminal_t_local]
+                     self._terminal_t_local, self._hull()]
 
     def _set_stage_params_and_yref(self):
         """Stage parameters, and the progress-speed target per stage: v_target,
@@ -494,6 +383,50 @@ class MPCCController:
                 yref_k[4] = self._v_target
             self.ocp_solver.cost_set(stage, "yref", yref_k)
 
+    def _seed_stages(self, x0, target_pos):
+        """Initial guess: positions interpolated toward target_pos, warm RPM,
+        theta advancing at the initial progress speed."""
+        cfg = self.cfg
+        v_init = cfg["init"]["v_theta"]
+        rpm_warm = cfg["init"]["rpm_warm"]
+        for stage in range(self.N_horizon + 1):
+            x_init = x0.copy()
+            if target_pos is not None:
+                t = stage / self.N_horizon
+                x_init[:3] = x0[:3] + t * (target_pos - x0[:3])
+            if stage > 0:
+                x_init[17] = rpm_warm
+                x_init[18] = rpm_warm
+            x_init[self.nmpc.IDX_THETA] = min(self.theta + stage * self._dt * v_init, self.theta_total)
+            x_init[self.nmpc.IDX_VTHETA] = v_init
+            self.ocp_solver.set(stage, "x", x_init)
+        u_init = np.zeros(self.nu)
+        u_init[6] = cfg["init"]["delta_v_theta"]
+        for stage in range(self.N_horizon):
+            self.ocp_solver.set(stage, "u", u_init)
+
+    def reseed(self, x_current):
+        """Reset the solver and seed it from the measured state: theta
+        re-projected near its last value, every stage at the measured state,
+        parameters rewritten. Used by the heavy recovery and when resuming."""
+        try:
+            self.ocp_solver.reset()
+        except Exception:
+            pass
+        if self.ref_is_traj and self.theta_total > 0:
+            th = self._project_onto_path(x_current[:3], theta_hint=self.theta, window=2.0)
+            if self.cfg["addons"]["progress_ratchet"]["enabled"]:
+                th = max(th, self.theta)
+            self.theta = float(np.clip(th, 0.0, self.theta_total))
+            x_current[self.nmpc.IDX_THETA] = self.theta
+        self.v_theta = self.cfg["init"]["v_theta"]
+        x_current[self.nmpc.IDX_VTHETA] = self.v_theta
+        self.get_current_ref_array()
+        self._seed_stages(x_current, None)
+        self._set_stage_params_and_yref()
+        self.ocp_solver.set(self.N_horizon, "p", self._terminal_params())
+        self._apply_locks(x_current)
+
     def initialize_mpc(self, x13, vbs, lcg):
         """Seed the solver: positions interpolated toward the first target,
         theta projected onto the path, a few warm-up solves."""
@@ -506,39 +439,19 @@ class MPCCController:
         self._wall_locked = False
         self._x13 = np.asarray(x13, dtype=float)
 
-        x0 = self.get_state_array(x13, vbs, lcg, is_init_state=not self._initialized)
-
         target_pos = None
         if self.ref_is_traj and self.trajectory is not None:
             target_pos = self.trajectory[0, :3]
         elif not self.ref_is_traj:
             target_pos = self.wp_array[:3]
 
-        v_init = cfg["init"]["v_theta"]
-        rpm_warm = cfg["init"]["rpm_warm"]
-        self.rpm_hat_1 = rpm_warm
-        self.rpm_hat_2 = rpm_warm
-
         if self.ref_is_traj and self.theta_total > 0:
-            self.theta = self._project_onto_path(x0[:3])
+            self.theta = self._project_onto_path(self._x13[:3])
             self.theta = np.clip(self.theta, 0.0, self.theta_total)
             self._loginfo(f"Init theta projected to {self.theta:.3f}/{self.theta_total:.3f}")
-
-        for stage in range(self.N_horizon + 1):
-            x_init = x0.copy()
-            if target_pos is not None:
-                t = stage / self.N_horizon
-                x_init[:3] = x0[:3] + t * (target_pos - x0[:3])
-            x_init[17] = rpm_warm
-            x_init[18] = rpm_warm
-            x_init[19] = min(self.theta + stage * self._dt * v_init, self.theta_total)
-            x_init[20] = v_init
-            self.ocp_solver.set(stage, "x", x_init)
-
-        u_init = np.zeros(self.nu)
-        u_init[6] = cfg["init"]["delta_v_theta"]
-        for stage in range(self.N_horizon):
-            self.ocp_solver.set(stage, "u", u_init)
+        self.v_theta = cfg["init"]["v_theta"]
+        x0 = self.get_state_array(x13, vbs, lcg)
+        self._seed_stages(x0, target_pos)
 
         self.ocp_solver.set(0, "lbx", x0)
         self.ocp_solver.set(0, "ubx", x0)
@@ -550,6 +463,7 @@ class MPCCController:
         yref_e[4] = cfg["progress"]["terminal_v_theta"]
         self.ocp_solver.cost_set(self.N_horizon, "yref", yref_e)
 
+        status = -1
         for i in range(cfg["init"]["warmup_solves"]):
             status = self.ocp_solver.solve()
             if status == 0:
@@ -771,8 +685,9 @@ class MPCCController:
         e_l_val = float(np.dot(pos_diff, t_hat))
         return pos_diff - e_l_val * t_hat, e_l_val
 
-    def trace_row(self, t_rel, now, x_current, mpc_solution, solver_status, solve_time):
-        """One trace row (strings, TRACE_HEADER order)."""
+    def trace_row(self, t_rel, now, x_current, mpc_solution, solver_status, solve_time, vbs_fb, lcg_fb):
+        """The path-mode trace columns (strings, TRACE_HEADER order up to the
+        common columns)."""
         r = self.ref[0, :] if (self.ref is not None and self.ref.shape[0] > 0) else None
         t_hat0 = self.path_t_hat[0] if self.path_t_hat is not None else (0.0, 0.0, 0.0)
         t_local0 = (self.path_t_local[0] if self.path_t_local is not None and len(self.path_t_local) > 0
@@ -872,7 +787,7 @@ class MPCCController:
             f"{np.rad2deg(yaw_cur):.3f}",
             f"{x_current[7]:.4f}", f"{x_current[8]:.4f}", f"{x_current[9]:.4f}",
             f"{x_current[10]:.4f}", f"{x_current[11]:.4f}", f"{x_current[12]:.4f}",
-            f"{x_current[13]:.3f}", f"{x_current[14]:.3f}",
+            f"{vbs_fb:.3f}", f"{lcg_fb:.3f}",
             f"{x_current[15]:.4f}", f"{x_current[16]:.4f}",
             f"{x_current[17]:.1f}", f"{x_current[18]:.1f}",
             f"{self.theta:.4f}", f"{self.v_theta:.4f}",

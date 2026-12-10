@@ -319,7 +319,7 @@ class SAM_casadi:
             p_CVbs_O=np.array(geo.p_CVbs_O, float),
             p_OC_O=self.p_OC_O,
             rho_w=self.rho_w,
-            x_vbs_dot_max=geo.vbs_dot_max,
+            x_vbs_dot_max=self.params.identified.vbs_rate,
         )
 
         self.lcg = LongitudinalCenterOfGravityControl(
@@ -329,7 +329,7 @@ class SAM_casadi:
             h_lcg_dim=geo.h_lcg_dim,
             p_CLcg0_O=np.array([geo.x_CLcg0 + geo.l_lcg_l / 2, 0, geo.h_lcg]),
             p_OC_O=self.p_OC_O,
-            x_lcg_dot_max=geo.lcg_dot_max,
+            x_lcg_dot_max=self.params.identified.lcg_rate,
         )
 
         self.propellers = Propellers(

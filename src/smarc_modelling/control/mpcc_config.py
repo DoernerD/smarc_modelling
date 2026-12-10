@@ -14,6 +14,10 @@ import os
 import yaml
 
 DEFAULT_PATH = os.path.join(os.path.dirname(__file__), "config", "mpcc_default.yaml")
+DEFAULT_PATHS = {
+    "path": DEFAULT_PATH,
+    "area_turn": os.path.join(os.path.dirname(__file__), "config", "area_turn_default.yaml"),
+}
 
 # Order of the stage residuals in control.NMPC.compute_stage_cost.
 STAGE_WEIGHT_KEYS = [
@@ -29,7 +33,7 @@ WEIGHT_SWITCHES = {
     "heading_term": ["heading"],
     "pitch_term": ["pitch"],
 }
-SLACK_KEYS = ["pos_x", "pos_y", "pos_z", "surge", "brake", "rpm_deadzone", "track", "pitch"]
+SLACK_KEYS = ["pos_x", "pos_y", "pos_z", "surge", "brake", "rpm_deadzone", "track", "pitch", "body"]
 
 
 def _merge(base, over, path=""):
@@ -59,14 +63,23 @@ def _dotted(cfg, item):
     node[parts[-1]] = value
 
 
-def load_config(path=None, overrides=None):
-    """Default config, merged with the file at `path` (if any), then with
-    `overrides`: a dict of the same shape, or a list of "a.b.c=value" strings."""
-    with open(DEFAULT_PATH) as f:
-        cfg = yaml.safe_load(f)
+def load_config(path=None, overrides=None, kind=None):
+    """Default config of the mode, merged with the file at `path` (if any),
+    then with `overrides`: a dict of the same shape, or a list of "a.b.c=value"
+    strings. The mode is `kind` ("path" or "area_turn"), else the file's
+    top-level `mode:` key, else "path"."""
+    user = {}
     if path:
         with open(os.path.expanduser(path)) as f:
-            _merge(cfg, yaml.safe_load(f) or {})
+            user = yaml.safe_load(f) or {}
+    kind = kind or user.get("mode") or "path"
+    if kind not in DEFAULT_PATHS:
+        raise ValueError(f"unknown controller mode {kind!r}: {', '.join(DEFAULT_PATHS)}")
+    with open(DEFAULT_PATHS[kind]) as f:
+        cfg = yaml.safe_load(f)
+    cfg.setdefault("mode", kind)
+    if user:
+        _merge(cfg, user)
     if isinstance(overrides, dict):
         _merge(cfg, copy.deepcopy(overrides))
     elif overrides:
@@ -112,9 +125,11 @@ def position_box(cfg, walls=None):
 def build_settings(cfg):
     """The settings that are compiled into the solver."""
     a = cfg["addons"]
-    return {"ocp": cfg["ocp"],
-            "brake_funnel": {k: a["brake_funnel"][k] for k in ("a_brake", "d_eps")},
-            "rpm_deadzone": {"rpm": a["rpm_deadzone"]["rpm"]}}
+    out = {"mode": cfg.get("mode", "path"), "ocp": cfg["ocp"],
+           "rpm_deadzone": {"rpm": a["rpm_deadzone"]["rpm"]}}
+    if "brake_funnel" in a:
+        out["brake_funnel"] = {k: a["brake_funnel"][k] for k in ("a_brake", "d_eps")}
+    return out
 
 
 def build_key(cfg, model_params_repr=""):
@@ -127,7 +142,8 @@ def build_key(cfg, model_params_repr=""):
     h.update(json.dumps(build_settings(cfg), sort_keys=True).encode())
     for f in (os.path.join(here, "control.py"),
               os.path.join(vehicles, "SAM_casadi.py"),
-              os.path.join(vehicles, "sam_params.py")):
+              os.path.join(vehicles, "sam_params.py"),
+              os.path.join(vehicles, "sam_actuators.py")):
         with open(f, "rb") as fh:
             h.update(fh.read())
     h.update(model_params_repr.encode())

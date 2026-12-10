@@ -3,12 +3,12 @@
 
 Plant: the SAM_casadi rigid-body and hydrodynamic equations (the same
 calculate_* chain as SAM_casadi.dynamics()), integrated with RK4 at
-`--plant-dt` (default 0.01 s). Actuators move toward the command at the
-plant's rate limits; by default these are SAM_casadi's own (VBS 7 %/s, LCG
-15 %/s from sam_params; stern, rudder and RPM follow the command at once, as
-in SAM_casadi.dynamics()). The plant's parameter set is separate from the
-controller's (`--plant-param`, `--thrust-scale`), so model mismatch can be
-studied.
+`--plant-dt` (default 0.01 s). Actuators follow the command with the
+actuator law of the plant's parameter set (vehicles/sam_actuators.py: VBS and
+LCG lag and rate limit; stern, rudder and RPM at once unless their lag is
+set). The plant's parameter set is separate from the controller's
+(`--plant-set`, `--plant-param`, `--thrust-scale`), so model mismatch can be
+studied. `--plant unity` uses the Unity-like plant instead (unity_plant.py).
 
 Controller: smarc_modelling.control.mpcc_controller.MPCCController, the same
 code the ROS node runs, called every `ocp.step` seconds with the plant state
@@ -63,9 +63,6 @@ DEFAULT_PLATFORM = os.path.expanduser(
 TANK_WALLS = {"x": [0.0, 9.0], "y": [-2.5, 2.5], "z": [0.0, 3.0]}
 # Unity spawn in the KTH tank (both 2026-12-10 runs started at x = 1.24, y = 0).
 DEFAULT_START = [1.24, 0.0, 0.36, 0.0]  # x, y, z, yaw_deg
-# Actuator values the ROS controller sends when it sets actuators neutral
-# (sam_diving_controller_config.yaml): VBS 0, LCG 50, angles 0, RPM 0.
-NEUTRAL = {"vbs": 0.0, "lcg": 50.0, "stern": 0.0, "rudder": 0.0, "rpm1": 0.0, "rpm2": 0.0}
 ACT_KEYS = ["vbs", "lcg", "stern", "rudder", "rpm1", "rpm2"]
 
 
@@ -91,7 +88,9 @@ def make_plant_params(thrust_scale=1.0, param_overrides=(), param_set=None):
 
 
 class Plant:
-    def __init__(self, params, dt=0.01, rates=None):
+    """SAM_casadi plant. `laws` overrides the actuator law per key: {key: (tau, rate)}."""
+
+    def __init__(self, params, dt=0.01, laws=None):
         import casadi as ca
         from smarc_modelling.vehicles.SAM_casadi import SAM_casadi
         self.params = params
@@ -105,15 +104,19 @@ class Plant:
         k3 = f(x + dt / 2 * k2, u)
         k4 = f(x + dt * k3, u)
         self._rk4 = ca.Function("rk4", [x, u], [x + dt / 6 * (k1 + 2 * k2 + 2 * k3 + k4)])
+        from smarc_modelling.vehicles import sam_actuators
         g = params.geometry
-        self.rates = {"vbs": g.vbs_dot_max, "lcg": g.lcg_dot_max,
-                      "stern": math.inf, "rudder": math.inf, "rpm1": math.inf, "rpm2": math.inf}
-        self.rates.update(rates or {})
+        self.laws = sam_actuators.laws(params)
+        self.laws.update({k: tuple(v) for k, v in (laws or {}).items()})
         self.limits = {"vbs": (0.0, 100.0), "lcg": (0.0, 100.0),
                        "stern": (-np.deg2rad(7), np.deg2rad(7)), "rudder": (-np.deg2rad(7), np.deg2rad(7)),
                        "rpm1": (-g.rpm_max, g.rpm_max), "rpm2": (-g.rpm_max, g.rpm_max)}
         self.x = np.zeros(13)
         self.act = dict(vbs=50.0, lcg=50.0, stern=0.0, rudder=0.0, rpm1=0.0, rpm2=0.0)
+
+    def feedback(self, key):
+        """VBS / LCG feedback: the actuator position."""
+        return self.act[key]
 
     def reset(self, x, y, z, yaw_deg=0.0, vbs=50.0, lcg=50.0):
         h = math.radians(yaw_deg) / 2
@@ -121,13 +124,14 @@ class Plant:
         self.act.update(vbs=vbs, lcg=lcg, stern=0.0, rudder=0.0, rpm1=0.0, rpm2=0.0)
 
     def advance(self, cmd, duration):
+        from smarc_modelling.vehicles import sam_actuators
         n = max(1, int(round(duration / self.dt)))
         for _ in range(n):
             for k in ACT_KEYS:
                 lo, hi = self.limits[k]
                 target = min(max(float(cmd[k]), lo), hi)
-                step = self.rates[k] * self.dt
-                self.act[k] += min(max(target - self.act[k], -step), step)
+                tau, rate = self.laws[k]
+                self.act[k] = float(sam_actuators.step(self.act[k], target, tau, rate, self.dt))
             u = np.array([self.act[k] for k in ACT_KEYS])
             self.x = np.array(self._rk4(self.x, u)).ravel()
             q = self.x[3:7]
@@ -146,12 +150,43 @@ def load_path(name_or_file):
     return out
 
 
-def load_walls(platform_file):
+def load_platform(platform_file):
+    """Platform dict (walls, limits); the tank walls alone if there is no file."""
     if platform_file and os.path.exists(os.path.expanduser(platform_file)):
         import yaml
         with open(os.path.expanduser(platform_file)) as f:
-            return yaml.safe_load(f).get("walls", TANK_WALLS)
-    return TANK_WALLS
+            p = yaml.safe_load(f)
+        p.setdefault("walls", TANK_WALLS)
+        return p
+    return {"walls": TANK_WALLS, "limits": {"hull_half_length": 0.75, "pitch_max_deg": 45.0}}
+
+
+def load_walls(platform_file):
+    return load_platform(platform_file)["walls"]
+
+
+def make_plant(spec):
+    """The plant of a run: "physical" (SAM_casadi, default) or "unity"."""
+    kind = spec.get("plant", "physical")
+    dt = float(spec.get("plant_dt", 0.01))
+    if kind == "unity":
+        from smarc_modelling.control.unity_plant import UnityPlant
+        return UnityPlant(dt=dt, options=spec.get("unity_options") or {})
+    if kind != "physical":
+        raise ValueError(f"plant {kind!r}: physical | unity")
+    return Plant(make_plant_params(float(spec.get("thrust_scale", 1.0)), spec.get("plant_params") or [],
+                                   spec.get("plant_set")),
+                 dt=dt, laws=spec.get("plant_laws"))
+
+
+def parse_windows(text):
+    """'10:13,20:20.5' -> [(10, 13), (20, 20.5)] (sim seconds)."""
+    out = []
+    for part in (text or "").split(","):
+        if part.strip():
+            a, b = part.split(":")
+            out.append((float(a), float(b)))
+    return out
 
 
 def euler_deg(q):
@@ -164,16 +199,19 @@ def euler_deg(q):
 
 def run(spec):
     """Run one closed-loop simulation. spec keys: name, path, overrides,
-    config, thrust_scale, plant_params, plant_rates, start, timeout,
+    config, thrust_scale, plant_params, plant_laws, start, timeout,
     plant_dt, out, platform, interp, plot, model_set (controller's parameter
-    set), plant_set (plant's parameter set). Returns the summary dict."""
+    set), plant_set (plant's parameter set), plant (physical | unity),
+    unity_options, fail_windows (list of (t0, t1): every solve fails in
+    them; tests the failure handling). Returns the summary dict."""
     from smarc_modelling.control.mpcc_config import load_config
     from smarc_modelling.control.mpcc_controller import TRACE_HEADER, MPCCController
 
     name = spec.get("name", "run")
     path_name = str(spec.get("path", "360"))
     cfg = load_config(spec.get("config"), spec.get("overrides") or [])
-    walls = load_walls(spec.get("platform", DEFAULT_PLATFORM))
+    platform = load_platform(spec.get("platform", DEFAULT_PLATFORM))
+    walls = platform["walls"]
     interp = tuple(spec.get("interp") or PATH_INTERP.get(path_name, ("cubic", "cubic", "cubic")))
     step = float(cfg["ocp"]["step"])
     timeout = float(spec.get("timeout", 370.0))
@@ -184,15 +222,17 @@ def run(spec):
 
     t_wall0 = time.time()
     logs = []
-    ctrl = MPCCController(cfg, walls=walls, rate=step, interpolators=interp, model_params=spec.get("model_set"),
+    ctrl = MPCCController(cfg, walls=walls, limits=platform, rate=step, interpolators=interp,
+                          model_params=spec.get("model_set"),
                           log=lambda lvl, msg: logs.append((lvl, msg)) if lvl == "warn" else None)
+    fail_windows = [tuple(w) for w in (spec.get("fail_windows") or [])]
+    if fail_windows:
+        ctrl.fail_injector = lambda tick: any(a <= (tick - 1) * step < b for a, b in fail_windows)
     t_setup = time.time() - t_wall0
     path = load_path(path_name)
     ctrl.set_path(path)
 
-    plant = Plant(make_plant_params(float(spec.get("thrust_scale", 1.0)), spec.get("plant_params") or [],
-                                    spec.get("plant_set")),
-                  dt=float(spec.get("plant_dt", 0.01)), rates=spec.get("plant_rates"))
+    plant = make_plant(spec)
     sx, sy, sz, syaw = spec.get("start", DEFAULT_START)
     plant.reset(sx, sy, sz, syaw)
 
@@ -204,15 +244,15 @@ def run(spec):
     t_loop0 = time.time()
     while t < timeout:
         x13 = plant.x.copy()
-        res = ctrl.step(x13, plant.act["vbs"], plant.act["lcg"], trace_time=lambda: (t, t_wall0 + t))
-        cmd = res.command if res.command is not None else NEUTRAL
+        res = ctrl.step(x13, plant.feedback("vbs"), plant.feedback("lcg"), trace_time=lambda: (t, t_wall0 + t))
+        cmd = res.command
         statuses.append(res.status)
         solve_times.append(res.solve_time)
         if res.trace_row is not None:
             tw.writerow(res.trace_row)
         roll, pitch, yaw = euler_deg(x13[3:7])
         plant_rows.append([t] + list(x13) + [roll, pitch, yaw] + [plant.act[k] for k in ACT_KEYS]
-                          + [float(cmd[k]) for k in ACT_KEYS] + [ctrl.theta, res.status])
+                          + [float(cmd[k]) for k in ACT_KEYS] + [ctrl.theta, res.status, int(res.neutral)])
         if res.completed:
             completed = True
             break
@@ -224,7 +264,7 @@ def run(spec):
     P = np.array(plant_rows)
     cols = (["t", "x", "y", "z", "qw", "qx", "qy", "qz", "u", "v", "w", "p", "q", "r",
              "roll_deg", "pitch_deg", "yaw_deg"] + [f"act_{k}" for k in ACT_KEYS]
-            + [f"cmd_{k}" for k in ACT_KEYS] + ["theta", "status"])
+            + [f"cmd_{k}" for k in ACT_KEYS] + ["theta", "status", "neutral"])
     with open(os.path.join(out, "plant.csv"), "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(cols)
@@ -234,6 +274,8 @@ def run(spec):
     summary.update(name=name, path=path_name, walls=walls, thrust_scale=float(spec.get("thrust_scale", 1.0)),
                    overrides=list(spec.get("overrides") or []), plant_params=list(spec.get("plant_params") or []),
                    model_set=spec.get("model_set") or "default", plant_set=spec.get("plant_set") or "default",
+                   plant=spec.get("plant", "physical"), config=spec.get("config"),
+                   fail_windows=[list(w) for w in fail_windows], warnings=len(logs),
                    wall_time_s=round(t_run, 1), setup_time_s=round(t_setup, 1), out=out)
     with open(os.path.join(out, "summary.json"), "w") as f:
         json.dump(summary, f, indent=1)
@@ -283,6 +325,7 @@ def summarize(P, cols, ctrl, completed, statuses, solve_times, step):
         mean_pitch_deg=round(float(pitch.mean()), 1),
         frac_reverse=round(float(np.mean(P[:, c["u"]] < -0.02)), 3),
         solver_fail_frac=round(float(np.mean(st != 0)), 4),
+        neutral_frac=round(float(np.mean(P[:, c["neutral"]])), 4),
         solve_time_p95_ms=round(1000 * float(np.percentile(solve_times, 95)), 1),
         frac_solve_over_100ms=round(float(np.mean(np.array(solve_times) > 0.1)), 4),
         frac_at_limit=lim,
@@ -363,7 +406,9 @@ def prebuild(specs):
     seen = set()
     for sp in specs:
         cfg = load_config(sp.get("config"), sp.get("overrides") or [])
-        n = NMPC(SAM_casadi(dt=cfg["ocp"]["step"], params=load_params(sp.get("model_set"))), cfg["ocp"]["step"], cfg["ocp"]["horizon"], False, config=cfg)
+        plat = load_platform(sp.get("platform", DEFAULT_PLATFORM))
+        n = NMPC(SAM_casadi(dt=cfg["ocp"]["step"], params=load_params(sp.get("model_set"))), cfg["ocp"]["step"],
+                 cfg["ocp"]["horizon"], False, config=cfg, walls=plat["walls"], limits=plat)
         d = n.export_dir()
         if d not in seen:
             seen.add(d)
@@ -374,7 +419,7 @@ def prebuild(specs):
 
 SUMMARY_COLS = ["name", "completed", "time_s", "progress", "end_dist_m", "max_cross_track_joined_m", "frac_outside_tube",
                 "depth_range_m", "pitch_range_deg", "mean_pitch_deg", "lcg_mean", "frac_reverse",
-                "solver_fail_frac", "longest_stall_s", "wall_time_s"]
+                "solver_fail_frac", "neutral_frac", "longest_stall_s", "wall_time_s"]
 
 
 def table(summaries):
@@ -400,6 +445,8 @@ def main(argv=None):
     ap.add_argument("--plant-dt", type=float, default=0.01)
     ap.add_argument("--model-set", default=None, help="controller model parameter set: default | sim | FILE")
     ap.add_argument("--plant-set", default=None, help="plant parameter set: default | sim | FILE")
+    ap.add_argument("--plant", default="physical", help="physical (SAM_casadi) | unity (unity_plant.py)")
+    ap.add_argument("--fail", default="", help="force solver failures in sim-time windows, e.g. 10:13,20:20.5")
     ap.add_argument("--start", type=float, nargs=4, default=DEFAULT_START, metavar=("X", "Y", "Z", "YAW_DEG"))
     ap.add_argument("--timeout", type=float, default=370.0, help="sim seconds")
     ap.add_argument("--interp", nargs=3, default=None, metavar=("X", "Y", "Z"))
@@ -438,7 +485,8 @@ def main(argv=None):
 
     spec = dict(name=a.name or f"{a.path}", path=a.path, config=a.config, overrides=a.override,
                 thrust_scale=a.thrust_scale, plant_params=a.plant_param, plant_dt=a.plant_dt,
-                model_set=a.model_set, plant_set=a.plant_set,
+                model_set=a.model_set, plant_set=a.plant_set, plant=a.plant,
+                fail_windows=parse_windows(a.fail),
                 start=a.start, timeout=a.timeout, interp=a.interp, platform=a.platform, out=a.out,
                 plot=not a.no_plot)
     s = run(spec)

@@ -70,11 +70,11 @@ def test_load_params_default_and_file(tmp_path):
     assert repr(load_params("default")) == repr(SAMParams())
     assert repr(load_params(None)) == repr(SAMParams())
     f = tmp_path / "set.yaml"
-    f.write_text("identified:\n  Xu: 12.5\n  p_CSsg_O: [0.7, 0.0, 0.01]\ngeometry:\n  vbs_dot_max: 9.0\n")
+    f.write_text("identified:\n  Xu: 12.5\n  p_CSsg_O: [0.7, 0.0, 0.01]\ngeometry:\n  l_lcg_r: 0.06\n")
     p = load_params(str(f))
     assert p.identified.Xu == 12.5
     assert np.allclose(p.identified.p_CSsg_O, [0.7, 0.0, 0.01])
-    assert p.geometry.vbs_dot_max == 9.0
+    assert p.geometry.l_lcg_r == 0.06
     assert p.identified.Xuu == SAMParams().identified.Xuu
     with pytest.raises(KeyError):
         apply_overrides(SAMParams(), {"identified": {"nope": 1.0}})

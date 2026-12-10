@@ -12,7 +12,9 @@
 #   Nr/Nrr                        trade off (corr -0.98); their sum per rate is set
 #   Mq                            poorly determined; Mqq, Yvv, Zww not determined
 #   Kp, Kpp                       not excited (no roll excitation); defaults kept
-#   vbs_dot_max, lcg_dot_max      rate-limit fits to first-order-lag actuators
+#   vbs/lcg tau and rate          stage-5 first-order-lag fits (results.json lag_tau, lag_rate);
+#                                 RMS 0.54 % (VBS), 4.5 % (LCG, which also sits off its command under pitch)
+#   tv/rpm                        immediate in Unity (defaults: no lag)
 identified:
   vbs_neutral: 49.97                    # [49.93 .. 50.06]
   p_CSsg_O: [0.75390, 0.0, 0.00656]     # cg_x [0.7539 .. 0.7540], cg_z [0.0063 .. 0.0068]
@@ -28,6 +30,7 @@ identified:
   Mqq: 57.8                             # [0 .. 143]; not determined
   Nr: 2.643                             # [0.2 .. 7.3]
   Nrr: 24.31                            # [0 .. 46.3]
-geometry:
-  vbs_dot_max: 10.27                    # %/s; Unity VBS is closer to a 2.9 s first-order lag
-  lcg_dot_max: 58.3                     # %/s; Unity LCG is closer to a 0.87 s first-order lag
+  vbs_tau: 2.8635                       # s   (rate-limit-only fit was 10.27 %/s, RMS 4.3 %)
+  vbs_rate: 22.791                      # %/s
+  lcg_tau: 0.87059                      # s   (rate-limit-only fit was 58.3 %/s, RMS 7.3 %)
+  lcg_rate: 143.52                      # %/s

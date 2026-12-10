@@ -1,9 +1,12 @@
-# acados MPCC formulation for SAM path following.
+# acados OCP formulations for SAM: path following (MPCC, class NMPC) and the
+# area-turn mode (class AreaTurnNMPC).
 #
-# Every number comes from the controller configuration
-# (smarc_modelling/control/config/mpcc_default.yaml, loaded by mpcc_config).
-# Design notes and the experiments that were tried and reverted are in
-# control/MPCC_NOTES.md; the tuning history is in git.
+# Every tuning number comes from the controller configuration
+# (control/config/mpcc_default.yaml or area_turn_default.yaml, loaded by
+# mpcc_config). Platform values (tank walls, hull half-length, the pitch limit
+# that keeps the DVL's bottom lock) come from the platform file. Design notes
+# and reverted experiments are in control/MPCC_NOTES.md; the tuning history is
+# in git.
 import os
 import sys
 
@@ -18,37 +21,73 @@ from acados_template import (
 )
 
 from smarc_modelling.control import mpcc_config
+from smarc_modelling.vehicles import sam_actuators
 
-# Bound used for "switched off" nonlinear constraints (never active).
+# Bound used for "switched off" constraints (never active).
 _INACTIVE = 1e9
 
 
+def platform_limits(limits):
+    """Platform limits with defaults filled in: {"walls", "hull_half_length",
+    "pitch_max_deg"}. `limits` is the platform dict (or a subset of it)."""
+    lim = dict(limits or {})
+    plat = dict(lim.get("limits") or {})
+    return {
+        "walls": lim.get("walls"),
+        "hull_half_length": float(plat.get("hull_half_length", lim.get("hull_half_length", 0.75))),
+        "pitch_max_deg": plat.get("pitch_max_deg", lim.get("pitch_max_deg")),
+    }
+
+
 class NMPC:
-    # Number of physical states / controls (before MPCC augmentation).
+    """MPCC path following.
+
+    State  x = [eta(7), nu(6), actuator commands(6), theta, v_theta, lagged actuator positions(n_lag)]
+    Control u = [actuator command rates(6), delta_v_theta]
+
+    The commands are what the controller sends; for an actuator with a lag
+    (sam_actuators, tau > 0) the vehicle model is driven by the lagged
+    position state, otherwise by the command itself.
+    """
     N_PHYS_STATES = 19
     N_PHYS_CONTROLS = 6
+    IDX_THETA = 19
+    IDX_VTHETA = 20
+    IDX_LAG0 = 21
+    MODEL_NAME = "SAM_equation_system"
 
-    # Index of x, z and surge inside the state-bound vectors lbx/ubx.
+    # Index of x, z inside the state-bound vectors lbx/ubx.
     IDX_X_BOX = 0
     IDX_Z_BOX = 2
-    # Order of the nonlinear constraints in con_h: brake, deadzone 1, deadzone 2, track, pitch.
+    # Nonlinear constraints (con_h), path mode.
+    H_NAMES = ["brake", "dz1", "dz2", "track", "pitch",
+               "nose_x", "nose_y", "nose_z", "tail_x", "tail_y", "tail_z"]
     IDX_BRAKE, IDX_DZ1, IDX_DZ2, IDX_TRACK, IDX_PITCH = 0, 1, 2, 3, 4
+    IDX_BODY = 5
+    N_SBX = 4  # soft state bounds: x, y, z, surge
 
-    def __init__(self, casadi_model, Ts, N_horizon, update_solver_settings, config=None, walls=None):
+    def __init__(self, casadi_model, Ts, N_horizon, update_solver_settings, config=None, walls=None,
+                 limits=None):
         """
         :param casadi_model: SAM_casadi instance (the controller's model)
         :param Ts: step (s); overrides config ocp.step
         :param N_horizon: stages; overrides config ocp.horizon
         :param update_solver_settings: True = always generate and build the solver
-        :param config: MPCC config dict (mpcc_config.load_config()); None = default file
-        :param walls: platform tank walls {"x": [..], "y": [..], "z": [..]} for the position box
+        :param config: config dict (mpcc_config.load_config()); None = default file
+        :param walls: platform tank walls {"x": [..], "y": [..], "z": [..]}
+        :param limits: platform dict or {"limits": {"hull_half_length", "pitch_max_deg"}}
         """
-        cfg = mpcc_config.load_config() if config is None else config
+        cfg = self._default_config() if config is None else config
         cfg = dict(cfg)
         cfg["ocp"] = dict(cfg["ocp"], horizon=int(N_horizon), step=float(Ts))
         self.cfg = cfg
-        self.walls = walls
+        self.limits = platform_limits(limits)
+        self.walls = walls if walls is not None else self.limits["walls"]
+        self.limits["walls"] = self.walls
         self._casadi_model = casadi_model
+        self.act_laws = sam_actuators.laws(casadi_model.params)
+        self.lag_keys = sam_actuators.lagged(casadi_model.params)
+        self.idx_lag = {k: self.IDX_LAG0 + j for j, k in enumerate(self.lag_keys)}
 
         self.ocp = AcadosOcp()
         self.model = self.export_dynamics_model(casadi_model)
@@ -60,202 +99,321 @@ class NMPC:
         self.N_horizon = N_horizon
         self.update_solver = update_solver_settings
 
-        # ---------------- Parameters ----------------
-        # p = [state_ref(21), control_ref(7), goal_pos(3), t_hat(3), theta_hat(1),
-        #      t_local_hat(3)] = 38
-        # t_hat (lookahead tangent) feeds the cost; t_local_hat (tangent at
-        # theta_hat) feeds the track constraint.
-        self.IDX_P_GOAL = self.nx + self.nu
-        n_params = self.nx + self.nu + 10
-        self.n_params = n_params
-        self.ocp.parameter_values = np.zeros((n_params,))
-        p_sym = ca.MX.sym("p", n_params)
-        self.model.p = p_sym
-        # Brake funnel and RPM deadzone values are compiled in ([R]): as
-        # parameters they change the solver's rounding, so the default
-        # would no longer reproduce the original controller exactly.
-        a_brake_p = float(self.cfg["addons"]["brake_funnel"]["a_brake"])
-        d_eps_p = float(self.cfg["addons"]["brake_funnel"]["d_eps"])
-        rpm_dz_p = float(self.cfg["addons"]["rpm_deadzone"]["rpm"])
+        self.n_params = self._n_params()
+        self.ocp.parameter_values = np.zeros((self.n_params,))
+        self.model.p = ca.MX.sym("p", self.n_params)
 
-        # ---------------- Cost ----------------
-        # Stage residual: [e_c_vec(3), e_l, v_theta, e_heading, e_pitch, e_sync,
-        #                  rudder, stern, yaw_rate, u(7)] = 18
-        # Terminal:       [same 11, heave velocity] = 12
-        self.n_stage_cost = 11 + self.nu
-        self.n_terminal_cost = 11 + 1
-        Q = np.diag(np.array(mpcc_config.stage_weights(cfg)))
-        R = np.diag(np.array(mpcc_config.rate_weights(cfg)))
-
-        self.ocp.cost.yref = np.zeros((self.n_stage_cost,))
-        self.ocp.cost.cost_type = "NONLINEAR_LS"
-        self.ocp.cost.W = ca.diagcat(Q, R).full()
-        self.ocp.model.cost_y_expr = self.compute_stage_cost(
-            self.model.x, self.model.u, self.model.p, terminal=False
-        )
-
-        self.ocp.cost.cost_type_e = "NONLINEAR_LS"
-        self.ocp.cost.W_e = ca.diagcat(Q, np.diag([float(cfg["weights"]["terminal_heave"])])).full()
-        self.ocp.model.cost_y_expr_e = self.compute_stage_cost(
-            self.model.x, self.model.u, self.ocp.model.p, terminal=True
-        )
-        self.ocp.cost.yref_e = np.zeros((self.n_terminal_cost,))
-
-        # ---------------- Bounds ----------------
-        self.ocp.constraints.x0 = np.zeros((self.nx,))  # set every tick by the controller
-        lbu, ubu = self.control_bounds(cfg)
-        self.ocp.constraints.lbu = lbu
-        self.ocp.constraints.ubu = ubu
-        self.ocp.constraints.idxbu = np.array([0, 1, 2, 3, 6])
-
-        # State bounds: position(3), surge, actuators(6), v_theta.
-        # Position and surge are soft (idxsbx); actuators and v_theta are hard.
-        lbx, ubx = self.state_bounds(cfg, walls)
-        idxbx = np.r_[[0, 1, 2], [7], [13, 14, 15, 16, 17, 18], [20]]
-        self.ocp.constraints.idxbx = idxbx
-        self.ocp.constraints.lbx = lbx
-        self.ocp.constraints.ubx = ubx
-        self.ocp.constraints.idxbx_e = idxbx
-        self.ocp.constraints.lbx_e = lbx
-        self.ocp.constraints.ubx_e = ubx
-        idxsbx = np.array([0, 1, 2, 3])
-        self.ocp.constraints.idxsbx = idxsbx
-        self.ocp.constraints.idxsbx_e = idxsbx
-
-        # ---------------- Nonlinear constraints (all soft) ----------------
-        # Brake funnel: u^2 - 2*a_brake*(|p - goal| + d_eps) <= 0. The controller
-        # puts goal_pos at the remaining path length ahead, so it acts on path distance.
-        x_goal = self.model.p[self.IDX_P_GOAL + 0]
-        y_goal = self.model.p[self.IDX_P_GOAL + 1]
-        z_goal = self.model.p[self.IDX_P_GOAL + 2]
-        dist_to_goal = ca.sqrt(
-            (self.model.x[0] - x_goal) ** 2
-            + (self.model.x[1] - y_goal) ** 2
-            + (self.model.x[2] - z_goal) ** 2
-            + float(cfg["ocp"]["goal_dist_eps"])
-        )
-        brake_h = self.model.x[7] ** 2 - 2.0 * a_brake_p * (dist_to_goal + d_eps_p)
-
-        # RPM deadzone: t^2 (1 - t^2) <= 0 with t = rpm / rpm_dz, i.e. rpm = 0 or |rpm| >= rpm_dz.
-        t1 = self.model.x[17] / rpm_dz_p
-        t2 = self.model.x[18] / rpm_dz_p
-        h_dz1 = t1**2 * (1.0 - t1**2)
-        h_dz2 = t2**2 * (1.0 - t2**2)
-
-        # Track tube: squared cross-track distance from p_ref, perpendicular to
-        # the LOCAL tangent, <= radius^2.
-        _idx_t = self.nx + self.nu + 3
-        _t_hat = self.model.p[_idx_t : _idx_t + 3]
-        _theta_hat = self.model.p[_idx_t + 3]
-        _t_local_hat = self.model.p[_idx_t + 4 : _idx_t + 7]
-        _theta = self.model.x[self.N_PHYS_STATES]
-        _p_ref = self.model.p[:3]
-        _path_pos_cost = _p_ref + _t_hat * (_theta - _theta_hat)
-        _pos_diff_cost = self.model.x[:3] - _path_pos_cost
-        _e_l_cost = ca.dot(_pos_diff_cost, _t_hat)
-        self.model.e_c_vec = _pos_diff_cost - _e_l_cost * _t_hat  # cost-side, for diagnostics
-        _pos_diff_track = self.model.x[:3] - _p_ref
-        _e_l_track = ca.dot(_pos_diff_track, _t_local_hat)
-        _e_c_track_vec = _pos_diff_track - _e_l_track * _t_local_hat
-        h_track = ca.dot(_e_c_track_vec, _e_c_track_vec)
-        self.r_track = float(cfg["addons"]["track_tube"]["radius"])
-
-        # Pitch limit on sin(pitch) = 2 (q0 q2 - q1 q3).
-        self.pitch_max_deg = float(cfg["addons"]["pitch_limit"]["max_deg"])
-        q0_c = self.model.x[3]
-        q1_c = self.model.x[4]
-        q2_c = self.model.x[5]
-        q3_c = self.model.x[6]
-        h_pitch = 2.0 * (q0_c * q2_c - q1_c * q3_c)
-
-        lh, uh = self.h_bounds(cfg)
-        self.ocp.model.con_h_expr = ca.vertcat(brake_h, h_dz1, h_dz2, h_track, h_pitch)
-        self.ocp.constraints.lh = lh
-        self.ocp.constraints.uh = uh
-        self.ocp.constraints.idxsh = np.arange(5)
-        self.ocp.model.con_h_expr_e = ca.vertcat(brake_h, h_dz1, h_dz2, h_track, h_pitch)
-        self.ocp.constraints.lh_e = lh
-        self.ocp.constraints.uh_e = uh
-        self.ocp.constraints.idxsh_e = np.arange(5)
-
-        # Slack penalties, order [sbx x, y, z, surge | sh brake, dz1, dz2, track, pitch].
-        Z, z = self.slack_penalties(cfg)
-        self.ocp.cost.Zl = Z
-        self.ocp.cost.Zu = Z
-        self.ocp.cost.zl = z
-        self.ocp.cost.zu = z
-        self.ocp.cost.Zl_e = Z
-        self.ocp.cost.Zu_e = Z
-        self.ocp.cost.zl_e = z
-        self.ocp.cost.zu_e = z
-
-        # ---------------- Solver ----------------
-        so = cfg["ocp"]["solver"]
-        self.ocp.solver_options.N_horizon = self.N_horizon
-        self.ocp.solver_options.tf = self.Tf
-        self.ocp.solver_options.qp_solver = so["qp_solver"]
-        self.ocp.solver_options.hpipm_mode = so["hpipm_mode"]
-        self.ocp.solver_options.hessian_approx = so["hessian_approx"]
-        self.ocp.solver_options.integrator_type = so["integrator_type"]
-        self.ocp.solver_options.sim_method_newton_iter = int(so["sim_method_newton_iter"])
-        self.ocp.solver_options.nlp_solver_type = so["nlp_solver_type"]
-        self.ocp.solver_options.nlp_solver_max_iter = int(so["nlp_solver_max_iter"])
-        self.ocp.solver_options.tol = float(so["tol"])
-        self.ocp.solver_options.qp_tol = float(so["qp_tol"])
-        self.ocp.solver_options.globalization = so["globalization"]
-        self.ocp.solver_options.levenberg_marquardt = float(so["levenberg_marquardt"])
+        self._build_cost()
+        self._build_constraints()
+        self._set_solver_options()
 
         # One-step integrator of the same model (the controller's next-state prediction).
         self.sim = AcadosSim()
         self.sim.model = self.model
-        self.sim.parameter_values = np.zeros(n_params)
+        self.sim.parameter_values = np.zeros(self.n_params)
         self.sim.solver_options.T = float(Ts)
         self.sim.solver_options.integrator_type = "ERK"
 
-    # ---------------- Run-time settings ----------------
+    # ---------------- formulation pieces shared by both modes ----------------
 
     @staticmethod
-    def control_bounds(cfg):
+    def _default_config():
+        return mpcc_config.load_config()
+
+    def export_dynamics_model(self, casadi_model):
+        n_lag = len(self.lag_keys)
+        x_sym = ca.MX.sym("x", self.N_PHYS_STATES + 2 + n_lag, 1)
+        u_sym = ca.MX.sym("u_sym", self.N_PHYS_CONTROLS + 1, 1)
+        x_dot_sym = ca.MX.sym("x_dot", self.N_PHYS_STATES + 2 + n_lag, 1)
+
+        x_dot = casadi_model.dynamics(export=True)
+        keys = sam_actuators.ACT_KEYS
+        act_pos = ca.vertcat(*[x_sym[self.idx_lag[k]] if k in self.idx_lag else x_sym[13 + i]
+                               for i, k in enumerate(keys)])
+        lag_dot = [sam_actuators.rate(x_sym[self.idx_lag[k]], x_sym[13 + keys.index(k)],
+                                      self.act_laws[k][0], self.act_laws[k][1])
+                   for k in self.lag_keys]
+        f_expl = ca.vertcat(
+            x_dot(x_sym[:13], act_pos),        # 13 physical state derivatives
+            u_sym[:6],                         # 6 command rates
+            x_sym[self.IDX_VTHETA],            # theta_dot = v_theta
+            u_sym[6],                          # v_theta_dot = delta_v_theta
+            *lag_dot,                          # lagged actuator positions
+        )
+        model = AcadosModel()
+        model.name = self.MODEL_NAME
+        model.x = x_sym
+        model.xdot = x_dot_sym
+        model.u = u_sym
+        model.f_expl_expr = f_expl
+        model.f_impl_expr = x_dot_sym - f_expl
+        return model
+
+    @staticmethod
+    def forward_axis(x):
+        """Body x axis in the world frame (first column of R(q))."""
+        q0, q1, q2, q3 = x[3], x[4], x[5], x[6]
+        return (1 - 2 * (q2**2 + q3**2),
+                2 * (q1 * q2 + q0 * q3),
+                2 * (q1 * q3 - q0 * q2))
+
+    def body_points(self, x, half_length):
+        """Nose and tail points (on the hull axis, +/- half_length from CO)."""
+        f = self.forward_axis(x)
+        nose = [x[i] + half_length * f[i] for i in range(3)]
+        tail = [x[i] - half_length * f[i] for i in range(3)]
+        return nose, tail
+
+    def body_point_bounds(self, cfg, walls):
+        """(lh, uh) of [nose x, y, z, tail x, y, z]: inside the walls by the
+        clearance; z from the surface limit to the floor minus the clearance.
+        Inactive unless bounds.limits uses body points."""
+        mode = cfg["bounds"]["limits"]
+        if mode not in ("box", "body_points", "both"):
+            raise ValueError(f"bounds.limits = {mode!r}: box | body_points | both")
+        if mode == "box":
+            return np.full(6, -_INACTIVE), np.full(6, _INACTIVE)
+        if walls is None:
+            raise ValueError("bounds.limits uses body points but the platform gives no walls")
+        c = float(cfg["bounds"]["body_points"]["clearance"])
+        sz = float(cfg["bounds"]["position_box"]["surface_z"])
+        lo = [walls["x"][0] + c, walls["y"][0] + c, sz]
+        hi = [walls["x"][1] - c, walls["y"][1] - c, walls["z"][1] - c]
+        return np.array(lo + lo, float), np.array(hi + hi, float)
+
+    def pitch_bound(self, cfg):
+        """sin of the platform pitch limit (DVL bottom lock), or inactive."""
+        if not cfg["addons"]["pitch_limit"]["enabled"]:
+            return _INACTIVE
+        deg = self.limits["pitch_max_deg"]
+        if deg is None:
+            raise ValueError("pitch limit enabled but the platform gives no limits.pitch_max_deg")
+        return float(np.sin(np.deg2rad(float(deg))))
+
+    def rate_bound_cmd(self, cfg, key):
+        """Bound on a command rate: an unlagged actuator is limited by its
+        identified rate; a lagged one (the lag carries the rate limit) by the
+        configured command slew."""
         r = cfg["bounds"]["rate"]
-        ub = np.array([r["vbs"], r["lcg"], r["thrust_vector"], r["thrust_vector"], r["delta_v_theta"]], dtype=float)
+        tau, rate = self.act_laws[key]
+        if key in ("vbs", "lcg"):
+            if tau > 0.0:
+                return float(r["lagged_command"])
+            return float(rate) if rate > 0 else float(r["lagged_command"])
+        return float(r["thrust_vector"])
+
+    def control_bounds(self, cfg):
+        ub = np.array([self.rate_bound_cmd(cfg, "vbs"), self.rate_bound_cmd(cfg, "lcg"),
+                       self.rate_bound_cmd(cfg, "stern"), self.rate_bound_cmd(cfg, "rudder"),
+                       cfg["bounds"]["rate"]["delta_v_theta"]], dtype=float)
         return -ub, ub
 
-    @staticmethod
-    def state_bounds(cfg, walls=None):
+    def state_bounds(self, cfg, walls=None):
+        """Position box (soft), surge (soft), commands (hard), v_theta (hard).
+        The box is inactive when bounds.limits = body_points (the locks may
+        still raise its lower x and z, see the controller)."""
         b = cfg["bounds"]
-        pos_lo, pos_hi = mpcc_config.position_box(cfg, walls)
+        if b["limits"] == "body_points":
+            pos_lo, pos_hi = [-_INACTIVE] * 3, [_INACTIVE] * 3
+        else:
+            pos_lo, pos_hi = mpcc_config.position_box(cfg, walls)
         tv = np.deg2rad(float(b["thrust_vector_deg"]))
         surge_min, surge_max = float(b["surge"][0]), float(b["surge"][1])
         act_lbx = np.array([b["vbs"][0], b["lcg"][0], -tv, -tv, b["rpm"][0], b["rpm"][0]], dtype=float)
         act_ubx = np.array([b["vbs"][1], b["lcg"][1], tv, tv, b["rpm"][1], b["rpm"][1]], dtype=float)
         lbx = np.r_[np.array(pos_lo, dtype=float), [surge_min], act_lbx, [0.0]]
-        ubx = np.r_[np.array(pos_hi, dtype=float), [surge_max], act_ubx, [surge_max]]
+        ubx = np.r_[np.array(pos_hi, dtype=float), [surge_max], act_ubx, [self.v_theta_max(cfg)]]
         return lbx, ubx
 
     @staticmethod
-    def h_bounds(cfg):
+    def v_theta_max(cfg):
+        return float(cfg["bounds"]["surge"][1])
+
+    def _idxbx(self):
+        return np.r_[[0, 1, 2], [7], [13, 14, 15, 16, 17, 18], [self.IDX_VTHETA]]
+
+    def _set_solver_options(self):
+        so = self.cfg["ocp"]["solver"]
+        o = self.ocp.solver_options
+        o.N_horizon = self.N_horizon
+        o.tf = self.Tf
+        o.qp_solver = so["qp_solver"]
+        o.hpipm_mode = so["hpipm_mode"]
+        o.hessian_approx = so["hessian_approx"]
+        o.integrator_type = so["integrator_type"]
+        o.sim_method_newton_iter = int(so["sim_method_newton_iter"])
+        o.nlp_solver_type = so["nlp_solver_type"]
+        o.nlp_solver_max_iter = int(so["nlp_solver_max_iter"])
+        o.tol = float(so["tol"])
+        o.qp_tol = float(so["qp_tol"])
+        o.globalization = so["globalization"]
+        o.levenberg_marquardt = float(so["levenberg_marquardt"])
+
+    # ---------------- path-mode formulation ----------------
+
+    def _n_params(self):
+        # p = [state_ref(nx), control_ref(nu), goal_pos(3), t_hat(3), theta_hat(1),
+        #      t_local_hat(3), hull_half_length(1)]
+        # t_hat (lookahead tangent) feeds the cost; t_local_hat (tangent at
+        # theta_hat) feeds the track constraint.
+        self.IDX_P_GOAL = self.nx + self.nu
+        self.IDX_P_T = self.IDX_P_GOAL + 3
+        self.IDX_P_HULL = self.IDX_P_T + 7
+        return self.nx + self.nu + 11
+
+    def stage_weights(self, cfg):
+        return mpcc_config.stage_weights(cfg)
+
+    def terminal_weights(self, cfg):
+        return self.stage_weights(cfg) + [float(cfg["weights"]["terminal_heave"])]
+
+    def _build_cost(self):
+        cfg = self.cfg
+        # Stage residual: [e_c_vec(3), e_l, v_theta, e_heading, e_pitch, e_sync,
+        #                  rudder, stern, yaw_rate, u(7)] = 18
+        # Terminal:       [same 11, heave velocity] = 12
+        Q = np.diag(np.array(self.stage_weights(cfg)))
+        R = np.diag(np.array(mpcc_config.rate_weights(cfg)))
+        y = self.compute_stage_cost(self.model.x, self.model.u, self.model.p, terminal=False)
+        y_e = self.compute_stage_cost(self.model.x, self.model.u, self.model.p, terminal=True)
+        self.n_stage_cost = y.rows()
+        self.n_terminal_cost = y_e.rows()
+        self.ocp.cost.cost_type = "NONLINEAR_LS"
+        self.ocp.cost.W = np.eye(Q.shape[0] + R.shape[0])  # canonical; real weights at run time
+        self.ocp.model.cost_y_expr = y
+        self.ocp.cost.yref = np.zeros((self.n_stage_cost,))
+        self.ocp.cost.cost_type_e = "NONLINEAR_LS"
+        self.ocp.cost.W_e = np.eye(self.n_terminal_cost)
+        self.ocp.model.cost_y_expr_e = y_e
+        self.ocp.cost.yref_e = np.zeros((self.n_terminal_cost,))
+
+    def _h_exprs(self):
+        """Nonlinear constraint expressions, H_NAMES order."""
+        cfg = self.cfg
+        x, p = self.model.x, self.model.p
+        # Brake funnel: u^2 - 2*a_brake*(|p - goal| + d_eps) <= 0. The controller
+        # puts goal_pos at the remaining path length ahead, so it acts on path distance.
+        a_brake = float(cfg["addons"]["brake_funnel"]["a_brake"])
+        d_eps = float(cfg["addons"]["brake_funnel"]["d_eps"])
+        g = p[self.IDX_P_GOAL:self.IDX_P_GOAL + 3]
+        dist_to_goal = ca.sqrt(ca.sumsqr(x[:3] - g) + float(cfg["ocp"]["goal_dist_eps"]))
+        brake_h = x[7] ** 2 - 2.0 * a_brake * (dist_to_goal + d_eps)
+        # RPM deadzone: t^2 (1 - t^2) <= 0 with t = rpm / rpm_dz, i.e. rpm = 0 or |rpm| >= rpm_dz.
+        rpm_dz = float(cfg["addons"]["rpm_deadzone"]["rpm"])
+        t1, t2 = x[17] / rpm_dz, x[18] / rpm_dz
+        # Track tube: squared cross-track distance from p_ref, perpendicular to
+        # the LOCAL tangent, <= radius^2.
+        t_local = p[self.IDX_P_T + 4:self.IDX_P_T + 7]
+        d = x[:3] - p[:3]
+        e_c = d - ca.dot(d, t_local) * t_local
+        h_track = ca.dot(e_c, e_c)
+        # Pitch limit on sin(pitch) = -fwd_z (valid only while |pitch| < 90 deg).
+        h_pitch = -self.forward_axis(x)[2]
+        nose, tail = self.body_points(x, p[self.IDX_P_HULL])
+        return [brake_h, t1**2 * (1.0 - t1**2), t2**2 * (1.0 - t2**2), h_track, h_pitch] + nose + tail
+
+    def h_bounds(self, cfg, walls=None):
+        walls = self.walls if walls is None else walls
         a = cfg["addons"]
-        lh = np.array([-1e9, -1e9, -1e9, 0.0, 0.0])
+        lh = np.array([-_INACTIVE, -_INACTIVE, -_INACTIVE, 0.0, 0.0])
         uh = np.array([0.0, 0.0, 0.0, 0.0, 0.0])
         if not a["brake_funnel"]["enabled"]:
             uh[0] = _INACTIVE
         if not a["rpm_deadzone"]["enabled"]:
             uh[1] = uh[2] = _INACTIVE
         uh[3] = float(a["track_tube"]["radius"]) ** 2 if a["track_tube"]["enabled"] else _INACTIVE
-        if a["pitch_limit"]["enabled"]:
-            s = np.sin(np.deg2rad(float(a["pitch_limit"]["max_deg"])))
-            lh[4], uh[4] = -s, s
-        else:
-            lh[4], uh[4] = -_INACTIVE, _INACTIVE
-        return lh, uh
+        s = self.pitch_bound(cfg)
+        lh[4], uh[4] = -s, s
+        blo, bhi = self.body_point_bounds(cfg, walls)
+        return np.r_[lh, blo], np.r_[uh, bhi]
 
-    @staticmethod
-    def slack_penalties(cfg):
+    def slack_order(self):
+        return ["pos_x", "pos_y", "pos_z", "surge", "brake", "rpm_deadzone", "rpm_deadzone", "track", "pitch"] \
+            + ["body"] * 6
+
+    def slack_penalties(self, cfg):
         s = cfg["slack"]
-        order = ["pos_x", "pos_y", "pos_z", "surge", "brake", "rpm_deadzone", "rpm_deadzone", "track", "pitch"]
-        Z = np.array([float(s[k][0]) for k in order])
-        z = np.array([float(s[k][1]) for k in order])
-        return Z, z
+        order = self.slack_order()
+        return (np.array([float(s[k][0]) for k in order]), np.array([float(s[k][1]) for k in order]))
+
+    def _build_constraints(self):
+        """Constraint structure. The numbers compiled in are canonical
+        placeholders (inactive bounds, unit weights and penalties):
+        apply_runtime_settings writes every run-time value after loading, so
+        a change of a run-time setting never forces a rebuild."""
+        cfg = self.cfg
+        c = self.ocp.constraints
+        c.x0 = np.zeros((self.nx,))  # set every tick by the controller
+        c.idxbu = np.array([0, 1, 2, 3, 6])
+        c.lbu, c.ubu = np.full(5, -_INACTIVE), np.full(5, _INACTIVE)
+        idxbx = self._idxbx()
+        lbx, ubx = np.full(len(idxbx), -_INACTIVE), np.full(len(idxbx), _INACTIVE)
+        c.idxbx, c.lbx, c.ubx = idxbx, lbx, ubx
+        c.idxbx_e, c.lbx_e, c.ubx_e = idxbx, lbx, ubx
+        idxsbx = np.arange(self.N_SBX)
+        c.idxsbx = idxsbx
+        c.idxsbx_e = idxsbx
+        h = ca.vertcat(*self._h_exprs())
+        nh = h.rows()
+        lh, uh = np.full(nh, -_INACTIVE), np.full(nh, _INACTIVE)
+        self.ocp.model.con_h_expr = h
+        self.ocp.model.con_h_expr_e = h
+        c.lh, c.uh, c.lh_e, c.uh_e = lh, uh, lh, uh
+        c.idxsh = np.arange(nh)
+        c.idxsh_e = np.arange(nh)
+        Z, z = np.ones(self.N_SBX + nh), np.ones(self.N_SBX + nh)
+        cost = self.ocp.cost
+        cost.Zl = cost.Zu = cost.Zl_e = cost.Zu_e = Z
+        cost.zl = cost.zu = cost.zl_e = cost.zu_e = z
+
+    def compute_stage_cost(self, x, u, p, terminal):
+        """
+        Stage and terminal cost residuals.
+
+          Stage:    [e_c_vec(3), e_l, v_theta, e_heading, e_pitch, e_sync,
+                     rudder, stern, yaw_rate, u_phys(6), delta_v_theta] = 18
+          Terminal: [same first 11, heave velocity w] = 12
+
+        All residuals use t_hat, the lookahead tangent; the track constraint
+        uses the local tangent. See MPCC_NOTES.md for why e_heading is the
+        one-basin atan2 form and e_sync is signed.
+
+        Valid while |pitch| < 90 deg: e_heading uses the horizontal projection
+        of the forward axis (undefined at +/-90 deg, gradient ~ 1/cos(pitch)),
+        e_pitch compares sines (sensitivity ~ cos(pitch)).
+        """
+        p_ref = p[:3]
+        t_hat = p[self.IDX_P_T:self.IDX_P_T + 3]
+        theta_hat = p[self.IDX_P_T + 3]
+        theta = x[self.IDX_THETA]
+
+        # Contour and lag errors against the path linearised at theta_hat.
+        path_pos = p_ref + t_hat * (theta - theta_hat)
+        pos_diff = x[:3] - path_pos
+        e_l = ca.dot(pos_diff, t_hat)
+        e_c_vec = pos_diff - e_l * t_hat
+
+        fwd_x, fwd_y, fwd_z = self.forward_axis(x)
+        cos_align = fwd_x * t_hat[0] + fwd_y * t_hat[1] + fwd_z * t_hat[2]
+
+        # Signed yaw error to the tangent's horizontal projection.
+        h_dot = fwd_x * t_hat[0] + fwd_y * t_hat[1]
+        h_cross = fwd_x * t_hat[1] - fwd_y * t_hat[0]
+        e_heading = ca.atan2(h_cross, h_dot)
+
+        # Pitch error; the nose-pitch sign follows the travel direction (smooth sign of cos_align).
+        smooth_sign = cos_align / ca.sqrt(cos_align**2 + float(self.cfg["ocp"]["smooth_sign_eps"]))
+        e_pitch = smooth_sign * (-fwd_z) - (-t_hat[2])
+
+        v_theta = x[self.IDX_VTHETA]
+        e_sync = v_theta - x[7] * cos_align
+
+        common = [e_c_vec, e_l, v_theta, e_heading, e_pitch, e_sync, x[16], x[15], x[12]]
+        if terminal:
+            return ca.vertcat(*common, x[9])
+        return ca.vertcat(*common, u[:self.N_PHYS_CONTROLS], u[self.N_PHYS_CONTROLS])
+
+    # ---------------- run time ----------------
 
     def apply_runtime_settings(self, solver, cfg=None, walls=None):
         """Write every run-time setting of `cfg` into a built solver: weights,
@@ -264,13 +422,12 @@ class NMPC:
         cfg = cfg or self.cfg
         walls = self.walls if walls is None else walls
         N = self.N_horizon
-        W = ca.diagcat(np.diag(mpcc_config.stage_weights(cfg)), np.diag(mpcc_config.rate_weights(cfg))).full()
-        W_e = ca.diagcat(np.diag(mpcc_config.stage_weights(cfg)),
-                         np.diag([float(cfg["weights"]["terminal_heave"])])).full()
+        W = ca.diagcat(np.diag(self.stage_weights(cfg)), np.diag(mpcc_config.rate_weights(cfg))).full()
+        W_e = np.diag(np.array(self.terminal_weights(cfg)))
         Z, z = self.slack_penalties(cfg)
         lbu, ubu = self.control_bounds(cfg)
         lbx, ubx = self.state_bounds(cfg, walls)
-        lh, uh = self.h_bounds(cfg)
+        lh, uh = self.h_bounds(cfg, walls)
         for k in range(N):
             solver.cost_set(k, "W", W)
             self._set_bound(solver, k, "lbu", lbu)
@@ -286,51 +443,23 @@ class NMPC:
                 solver.cost_set(k, field, val)
         self.cfg = cfg
         self.walls = walls
+        self.box_lbx = lbx.copy()
 
     @staticmethod
     def _set_bound(solver, stage, field, value):
         """Set a bound vector, keeping the solver's own value wherever the new
-        one differs only by rounding. The generated code stores bounds as
-        decimal literals, which can be one ulp off the Python double (7 deg
-        becomes 0.12217304763960309); rewriting such a value would change the
-        solver's arithmetic without changing the setting."""
+        one differs only by rounding (the generated code stores bounds as
+        decimal literals, which can be one ulp off the Python double)."""
         cur = np.asarray(solver.constraints_get(stage, field), dtype=float)
         value = np.asarray(value, dtype=float)
         keep = np.isclose(value, cur, rtol=1e-14, atol=0.0)
         solver.constraints_set(stage, field, np.where(keep, cur, value))
 
-    def export_dynamics_model(self, casadi_model):
-        # Augmented state: [physical(13), actuator_state(6), theta(1), v_theta(1)] = 21
-        # Augmented control: [actuator_rates(6), delta_v_theta(1)] = 7
-        x_sym = ca.MX.sym("x", self.N_PHYS_STATES + 2, 1)
-        u_sym = ca.MX.sym("u_sym", self.N_PHYS_CONTROLS + 1, 1)
-        x_dot_sym = ca.MX.sym("x_dot", self.N_PHYS_STATES + 2, 1)
-
-        x_dot = casadi_model.dynamics(export=True)
-        f_expl = ca.vertcat(
-            x_dot(x_sym[:13], x_sym[13:19]),   # 13 physical state derivatives
-            u_sym[:6],                         # 6 actuator rates
-            x_sym[20],                         # theta_dot = v_theta
-            u_sym[6],                          # v_theta_dot = delta_v_theta
-        )
-        f_impl = x_dot_sym - f_expl
-
-        model = AcadosModel()
-        model.name = "SAM_equation_system"
-        model.x = x_sym
-        model.xdot = x_dot_sym
-        model.u = u_sym
-        model.f_expl_expr = f_expl
-        model.f_impl_expr = f_impl
-        return model
-
     def export_dir(self):
         """Build directory, keyed by everything compiled into the solver."""
-        # Fixed print options: repr() of the parameter arrays follows
-        # np.set_printoptions, which the controller changes at run time.
         with np.printoptions(precision=17, threshold=sys.maxsize, linewidth=10**6):
             params = repr(getattr(self._casadi_model, "params", ""))
-        key = mpcc_config.build_key(self.cfg, params)
+        key = mpcc_config.build_key(self.cfg, params + self.MODEL_NAME)
         return os.path.join(os.path.expanduser("~"), "acados_generated_code", f"mpcc_{key}")
 
     def setup(self):
@@ -345,7 +474,6 @@ class NMPC:
         build = bool(self.update_solver) or not (os.path.exists(solver_json) and os.path.exists(sim_json))
         print(f"\033[92mNMPC setup: {'building' if build else 'loading'} {save_dir}\033[0m")
         os.makedirs(save_dir, exist_ok=True)
-
         acados_ocp_solver = AcadosOcpSolver(self.ocp, json_file=solver_json, generate=build, build=build)
         acados_integrator = AcadosSimSolver(self.sim, json_file=sim_json, generate=build, build=build)
         self.apply_runtime_settings(acados_ocp_solver)
@@ -358,133 +486,113 @@ class NMPC:
         r_sq = np.atleast_1d(np.asarray(r_track, dtype=float)) ** 2
         broadcast = r_sq.size == 1
         for i, k in enumerate(stages):
-            val = float(r_sq[0] if broadcast else r_sq[i])
             uh = solver.constraints_get(k, "uh")
-            uh[self.IDX_TRACK] = val
+            uh[self.IDX_TRACK] = float(r_sq[0] if broadcast else r_sq[i])
             solver.constraints_set(k, "uh", uh)
 
+
+class AreaTurnNMPC(NMPC):
+    """Area-turn mode: change heading by a given angle while the nose and the
+    tail stay inside a circle.
+
+    Same state, model and actuator handling as NMPC; the progress variable
+    theta is the heading change done (rad), and it drives the heading
+    reference psi_ref = psi0 + dir * theta. No path terms.
+
+    Parameters p = [centre_x, centre_y, psi0, dir, z_ref, hull_half_length]
+    Stage residual: [e_heading, v_theta, z - z_ref, sin(pitch), centre_x err,
+                     centre_y err, u, v, yaw_rate, rudder, stern, u(7)] = 18
+    Terminal:       [first 11, w] = 12
+    Constraints (soft): rpm deadzone (2), pitch, body points vs walls (6),
+                     nose and tail inside the circle (2), speed (1).
+    """
+    MODEL_NAME = "SAM_area_turn"
+    H_NAMES = ["dz1", "dz2", "pitch", "nose_x", "nose_y", "nose_z", "tail_x", "tail_y", "tail_z",
+               "circle_nose", "circle_tail", "speed"]
+    IDX_DZ1, IDX_DZ2, IDX_PITCH = 0, 1, 2
+    IDX_BODY = 3
+    IDX_CIRCLE = 9
+    IDX_SPEED = 11
+    STAGE_KEYS = ["heading", "progress_speed", "depth", "pitch", "centre", "centre",
+                  "surge", "sway", "yaw_rate", "rudder_angle", "stern_angle"]
+
+    @staticmethod
+    def _default_config():
+        return mpcc_config.load_config(kind="area_turn")
+
+    def _n_params(self):
+        self.IDX_P_CENTRE = 0
+        self.IDX_P_PSI0 = 2
+        self.IDX_P_DIR = 3
+        self.IDX_P_ZREF = 4
+        self.IDX_P_HULL = 5
+        return 6
+
+    def stage_weights(self, cfg):
+        w = cfg["weights"]
+        return [float(w[k]) for k in self.STAGE_KEYS]
+
+    def terminal_weights(self, cfg):
+        w = cfg["weights"]
+        return [float(w[k]) * float(w.get("terminal_scale", 1.0)) for k in self.STAGE_KEYS] \
+            + [float(w["terminal_heave"])]
+
+    @staticmethod
+    def v_theta_max(cfg):
+        return float(np.deg2rad(cfg["progress"]["turn_rate_max_deg"]))
+
     def compute_stage_cost(self, x, u, p, terminal):
-        """
-        Stage and terminal cost residuals.
-
-          Stage:    [e_c_vec(3), e_l, v_theta, e_heading, e_pitch, e_sync,
-                     rudder, stern, yaw_rate, u_phys(6), delta_v_theta] = 18
-          Terminal: [same first 11, heave velocity w] = 12
-
-        All residuals use t_hat, the lookahead tangent (p[nx+nu+3 : nx+nu+6]);
-        the track constraint uses the local tangent. See MPCC_NOTES.md for why
-        e_heading is the one-basin atan2 form and e_sync is signed.
-        """
-        p_ref = p[:3]
-        idx_t = x.rows() + u.rows() + 3   # skip ref_row + goal_pos
-        t_hat = p[idx_t : idx_t + 3]
-        theta_hat = p[idx_t + 3]
-        theta = x[self.N_PHYS_STATES]
-
-        # Contour and lag errors against the path linearised at theta_hat.
-        path_pos = p_ref + t_hat * (theta - theta_hat)
-        pos_diff = x[:3] - path_pos
-        e_l = ca.dot(pos_diff, t_hat)
-        e_c_vec = pos_diff - e_l * t_hat
-
-        # Vehicle forward axis (first column of the rotation matrix).
-        q0_s, q1_s, q2_s, q3_s = x[3], x[4], x[5], x[6]
-        fwd_x = 1 - 2 * (q2_s**2 + q3_s**2)
-        fwd_y = 2 * (q1_s * q2_s + q0_s * q3_s)
-        fwd_z = 2 * (q1_s * q3_s - q0_s * q2_s)
-        cos_align = fwd_x * t_hat[0] + fwd_y * t_hat[1] + fwd_z * t_hat[2]
-
-        # Signed yaw error to the tangent's horizontal projection.
-        h_dot = fwd_x * t_hat[0] + fwd_y * t_hat[1]
-        h_cross = fwd_x * t_hat[1] - fwd_y * t_hat[0]
-        e_heading = ca.atan2(h_cross, h_dot)
-
-        # Pitch error; the nose-pitch sign follows the travel direction (smooth sign of cos_align).
-        smooth_sign = cos_align / ca.sqrt(cos_align**2 + float(self.cfg["ocp"]["smooth_sign_eps"]))
-        e_pitch = smooth_sign * (-fwd_z) - (-t_hat[2])
-
-        # Progress speed (target set per stage through yref).
-        v_theta = x[self.N_PHYS_STATES + 1]
-
-        # Progress speed vs along-path vehicle speed (signed).
-        v_along = x[7] * cos_align
-        e_sync = v_theta - v_along
-
-        e_rudder_auth = x[16]
-        e_stern_auth = x[15]
-        yaw_rate = x[12]
-
+        psi_ref = p[self.IDX_P_PSI0] + p[self.IDX_P_DIR] * x[self.IDX_THETA]
+        fwd_x, fwd_y, fwd_z = self.forward_axis(x)
+        tx, ty = ca.cos(psi_ref), ca.sin(psi_ref)
+        # Signed yaw error to psi_ref from the horizontal projection of the
+        # forward axis (same form and same |pitch| < 90 deg validity as path mode).
+        e_heading = ca.atan2(fwd_x * ty - fwd_y * tx, fwd_x * tx + fwd_y * ty)
+        common = [e_heading, x[self.IDX_VTHETA], x[2] - p[self.IDX_P_ZREF], -fwd_z,
+                  x[0] - p[self.IDX_P_CENTRE], x[1] - p[self.IDX_P_CENTRE + 1],
+                  x[7], x[8], x[12], x[16], x[15]]
         if terminal:
-            return ca.vertcat(
-                e_c_vec, e_l, v_theta, e_heading, e_pitch, e_sync,
-                e_rudder_auth, e_stern_auth,
-                yaw_rate,
-                x[9],
-            )
-        else:
-            return ca.vertcat(
-                e_c_vec, e_l, v_theta, e_heading, e_pitch, e_sync,
-                e_rudder_auth, e_stern_auth,
-                yaw_rate,
-                u[:self.N_PHYS_CONTROLS], u[self.N_PHYS_CONTROLS],
-            )
+            return ca.vertcat(*common, x[9])
+        return ca.vertcat(*common, u[:self.N_PHYS_CONTROLS], u[self.N_PHYS_CONTROLS])
 
-    def x_error(self, x, u, ref, terminal):
-        """
-        MPCC cost residual.
+    def _h_exprs(self):
+        cfg = self.cfg
+        x, p = self.model.x, self.model.p
+        rpm_dz = float(cfg["addons"]["rpm_deadzone"]["rpm"])
+        t1, t2 = x[17] / rpm_dz, x[18] / rpm_dz
+        nose, tail = self.body_points(x, p[self.IDX_P_HULL])
+        c = p[self.IDX_P_CENTRE:self.IDX_P_CENTRE + 2]
+        circ_n = (nose[0] - c[0]) ** 2 + (nose[1] - c[1]) ** 2
+        circ_t = (tail[0] - c[0]) ** 2 + (tail[1] - c[1]) ** 2
+        speed = x[7] ** 2 + x[8] ** 2 + x[9] ** 2
+        return ([t1**2 * (1.0 - t1**2), t2**2 * (1.0 - t2**2), -self.forward_axis(x)[2]]
+                + nose + tail + [circ_n, circ_t, speed])
 
-        Stage  (terminal=False): [e_c_vec(3), e_l(1), e_heading(1), v_theta(1), u_phys(6)] = 12
-            Contour/lag errors from a locally-linearized path.  e_heading aligns
-            the vehicle's forward axis with the path tangent, preventing lateral
-            drift and overshoots at turns.  v_theta is the raw progress speed —
-            the controller sets yref[5] = v_target so the quadratic cost acts as
-            a progress reward.
+    def pitch_bound(self, cfg):
+        """The tighter of the platform limit and the mode's "near level" limit."""
+        s_plat = NMPC.pitch_bound(self, cfg)
+        lvl = cfg["area"]["pitch_level_deg"]
+        s_lvl = float(np.sin(np.deg2rad(float(lvl)))) if lvl is not None else _INACTIVE
+        return min(s_plat, s_lvl)
 
-        Terminal (terminal=True): [pos_error(3), q_att_error(4), vel_error(6)] = 13
-            Position + heading + velocity tracking to the final waypoint.
-        """
-        if terminal:
-            pos_error = x[:3] - ref[:3]
+    def h_bounds(self, cfg, walls=None):
+        walls = self.walls if walls is None else walls
+        a = cfg["addons"]
+        ar = cfg["area"]
+        lh = np.array([-_INACTIVE, -_INACTIVE, 0.0])
+        uh = np.array([0.0, 0.0, 0.0])
+        if not a["rpm_deadzone"]["enabled"]:
+            uh[0] = uh[1] = _INACTIVE
+        s = self.pitch_bound(cfg)
+        lh[2], uh[2] = -s, s
+        blo, bhi = self.body_point_bounds(cfg, walls)
+        r_in = float(ar["radius"]) - float(ar["clearance"])
+        if r_in <= 0:
+            raise ValueError("area.radius must exceed area.clearance")
+        vmax = float(ar["speed_max"])
+        return (np.r_[lh, blo, [-_INACTIVE, -_INACTIVE, -_INACTIVE]],
+                np.r_[uh, bhi, [r_in**2, r_in**2, vmax**2]])
 
-            q1 = ref[3:7]
-            q1 = q1 / ca.norm_2(q1)
-            q2 = x[3:7]
-            q_conj = ca.vertcat(q2[0], -q2[1], -q2[2], -q2[3])
-            q2 = q_conj / ca.norm_2(q2)
-
-            q_w = q1[0] * q2[0] - q1[1] * q2[1] - q1[2] * q2[2] - q1[3] * q2[3]
-            q_x = q1[0] * q2[1] + q1[1] * q2[0] + q1[2] * q2[3] - q1[3] * q2[2]
-            q_y = q1[0] * q2[2] - q1[1] * q2[3] + q1[2] * q2[0] + q1[3] * q2[1]
-            q_z = q1[0] * q2[3] + q1[1] * q2[2] - q1[2] * q2[1] + q1[3] * q2[0]
-
-            q_error = ca.vertcat(q_w, q_x, q_y, q_z)
-            q_error = ca.if_else(q_w < 0, -q_error, q_error)
-            q_att_error = ca.vertcat(
-                1.0 - q_error[0], q_error[1], q_error[2], q_error[3]
-            )
-            vel_error = x[7:13] - ref[7:13]
-            return ca.vertcat(pos_error, q_att_error, vel_error)
-
-        # ---- MPCC stage cost ----
-        p_ref = ref[:3]
-        idx_t = self.nx + self.nu + 3          # start of t_hat in param vector
-        t_hat = ref[idx_t : idx_t + 3]
-        theta_hat = ref[idx_t + 3]
-        theta = x[self.N_PHYS_STATES]          # x[19]
-
-        path_pos = p_ref + t_hat * (theta - theta_hat)
-        pos_diff = x[:3] - path_pos
-        e_l = ca.dot(pos_diff, t_hat)
-        e_c_vec = pos_diff - e_l * t_hat
-
-        # Heading alignment: vehicle forward axis (from quaternion) vs path tangent.
-        # e_heading = 0 when aligned, 2 when facing backward.
-        q0, q1q, q2q, q3q = x[3], x[4], x[5], x[6]
-        fwd_x = 1 - 2 * (q2q**2 + q3q**2)
-        fwd_y = 2 * (q1q * q2q + q0 * q3q)
-        fwd_z = 2 * (q1q * q3q - q0 * q2q)
-        e_heading = 1 - (fwd_x * t_hat[0] + fwd_y * t_hat[1] + fwd_z * t_hat[2])
-
-        v_theta = u[self.N_PHYS_CONTROLS]      # u[6]
-
-        return ca.vertcat(e_c_vec, e_l, e_heading, v_theta, u[:self.N_PHYS_CONTROLS])
+    def slack_order(self):
+        return (["pos_x", "pos_y", "pos_z", "surge", "rpm_deadzone", "rpm_deadzone", "pitch"]
+                + ["body"] * 6 + ["area", "area", "speed"])

@@ -475,10 +475,12 @@ def main():
 
     results["actuators"] = fit_actuators(runs)
     p_id = params_from_theta(theta, base)
-    if "vbs" in results["actuators"]:
-        p_id.geometry.vbs_dot_max = results["actuators"]["vbs"]["rate_limit"]
-    if "lcg" in results["actuators"]:
-        p_id.geometry.lcg_dot_max = results["actuators"]["lcg"]["rate_limit"]
+    # Actuator dynamics: the first-order lag fit (the model's actuator law, see
+    # sam_params.Identified vbs_tau / vbs_rate).
+    for key in ("vbs", "lcg"):
+        if key in results["actuators"]:
+            setattr(p_id.identified, f"{key}_tau", results["actuators"][key]["lag_tau"])
+            setattr(p_id.identified, f"{key}_rate", results["actuators"][key]["lag_rate"])
     results["theta_identified"] = dict(zip(THETA, map(float, theta)))
     results["theta_default"] = dict(zip(THETA, map(float, th_default)))
     results["characteristics"] = dict(default=characteristics(base, "default"),
@@ -500,10 +502,10 @@ def write_param_file(p_id, base, theta, results, path):
             idn["p_CSsg_O"] = [float(v) for v in p_id.identified.p_CSsg_O]
         else:
             idn[n] = float(theta[IDX[n]])
+    for k in ("vbs_tau", "vbs_rate", "lcg_tau", "lcg_rate"):
+        if getattr(p_id.identified, k) != getattr(base.identified, k):
+            idn[k] = float(getattr(p_id.identified, k))
     geo = {}
-    for k in ("vbs_dot_max", "lcg_dot_max"):
-        if getattr(p_id.geometry, k) != getattr(base.geometry, k):
-            geo[k] = float(getattr(p_id.geometry, k))
     lines = [f"# Identified SAM_casadi parameters. Generated {results['date']} by",
              "# smarc_modelling.sysid.identify from", f"#   {results['run_dir']}",
              "# Only values that differ from sam_params.py defaults. Fit quality and",
