@@ -1,0 +1,442 @@
+#!/usr/bin/env python3
+"""Closed-loop simulation of the MPCC controller against SAM_casadi, no ROS.
+
+Plant: the SAM_casadi rigid-body and hydrodynamic equations (the same
+calculate_* chain as SAM_casadi.dynamics()), integrated with RK4 at
+`--plant-dt` (default 0.01 s). Actuators move toward the command at the
+plant's rate limits; by default these are SAM_casadi's own (VBS 7 %/s, LCG
+15 %/s from sam_params; stern, rudder and RPM follow the command at once, as
+in SAM_casadi.dynamics()). The plant's parameter set is separate from the
+controller's (`--plant-param`, `--thrust-scale`), so model mismatch can be
+studied.
+
+Controller: smarc_modelling.control.mpcc_controller.MPCCController, the same
+code the ROS node runs, called every `ocp.step` seconds with the plant state
+(exact, no noise, no delay). VBS and LCG feedback are the plant's actuator
+positions; stern, rudder and RPM come from the controller's own estimators,
+as on the vehicle.
+
+Output per run, in --out (default ~/dev/traces/pysim/<name>_<time>/):
+  trace.csv     the ROS controller's per-tick trace columns, t = sim time
+  plant.csv     plant state and actuator positions per tick
+  summary.json  completion, time, errors, ranges, failures, limits
+  plot.png      top view, side view, actuators over time
+
+Usage:
+  python3 -m smarc_modelling.control.closed_loop_sim --path 360
+  python3 -m smarc_modelling.control.closed_loop_sim --path straight_dive -o addons.track_tube.enabled=false
+  python3 -m smarc_modelling.control.closed_loop_sim --path 360 --thrust-scale 1.9
+  python3 -m smarc_modelling.control.closed_loop_sim --batch runs.yaml --jobs 6
+
+Batch file (YAML):
+  defaults: {path: 360, timeout: 370}
+  runs:
+    - {name: default}
+    - {name: no_tube, overrides: [addons.track_tube.enabled=false]}
+    - {name: strong_thrust, thrust_scale: 1.9}
+"""
+
+import argparse
+import copy
+import csv
+import datetime
+import json
+import math
+import os
+import sys
+import time
+
+import numpy as np
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+PATH_DIR = os.path.join(HERE, "paths")
+PATHS = {
+    "straight_dive": "straight_dive.csv",
+    "turn90_dive": "turn90_dive.csv",
+    "360": "gentle_dive_test_wide_2_pchip_y_360_turn.csv",
+}
+# Per-axis interpolators the paths were made for (the 360 path needs pchip on y).
+PATH_INTERP = {"360": ("cubic", "pchip", "cubic")}
+DEFAULT_PLATFORM = os.path.expanduser(
+    "~/dev/ros2_ws/src/smarc2/behaviours/sam/sam_diving_controller/config/platform_sim.yaml")
+TANK_WALLS = {"x": [0.0, 9.0], "y": [-2.5, 2.5], "z": [0.0, 3.0]}
+# Unity spawn in the KTH tank (both 2026-12-10 runs started at x = 1.24, y = 0).
+DEFAULT_START = [1.24, 0.0, 0.36, 0.0]  # x, y, z, yaw_deg
+# Actuator values the ROS controller sends when it sets actuators neutral
+# (sam_diving_controller_config.yaml): VBS 0, LCG 50, angles 0, RPM 0.
+NEUTRAL = {"vbs": 0.0, "lcg": 50.0, "stern": 0.0, "rudder": 0.0, "rpm1": 0.0, "rpm2": 0.0}
+ACT_KEYS = ["vbs", "lcg", "stern", "rudder", "rpm1", "rpm2"]
+
+
+# ---------------------------------------------------------------- plant
+
+def make_plant_params(thrust_scale=1.0, param_overrides=()):
+    """SAMParams for the plant. thrust_scale multiplies propeller thrust and
+    torque (divides fwd_prop_scaling and rev_prop_scaling); param_overrides
+    are "group.name=value" strings (e.g. identified.Xuu=60)."""
+    from smarc_modelling.vehicles.sam_params import SAMParams
+    p = SAMParams()
+    p.identified.fwd_prop_scaling = p.identified.fwd_prop_scaling / thrust_scale
+    p.identified.rev_prop_scaling = p.identified.rev_prop_scaling / thrust_scale
+    for item in param_overrides:
+        key, val = item.split("=", 1)
+        group, name = key.split(".")
+        obj = getattr(p, group)
+        if not hasattr(obj, name):
+            raise KeyError(f"no plant parameter {key}")
+        setattr(obj, name, float(val))
+    return p
+
+
+class Plant:
+    def __init__(self, params, dt=0.01, rates=None):
+        import casadi as ca
+        from smarc_modelling.vehicles.SAM_casadi import SAM_casadi
+        self.params = params
+        self.dt = dt
+        model = SAM_casadi(dt=dt, params=params)
+        f = model.dynamics(export=True)  # x13, actuator positions(6) -> x13_dot
+        x = ca.MX.sym("x", 13)
+        u = ca.MX.sym("u", 6)
+        k1 = f(x, u)
+        k2 = f(x + dt / 2 * k1, u)
+        k3 = f(x + dt / 2 * k2, u)
+        k4 = f(x + dt * k3, u)
+        self._rk4 = ca.Function("rk4", [x, u], [x + dt / 6 * (k1 + 2 * k2 + 2 * k3 + k4)])
+        g = params.geometry
+        self.rates = {"vbs": g.vbs_dot_max, "lcg": g.lcg_dot_max,
+                      "stern": math.inf, "rudder": math.inf, "rpm1": math.inf, "rpm2": math.inf}
+        self.rates.update(rates or {})
+        self.limits = {"vbs": (0.0, 100.0), "lcg": (0.0, 100.0),
+                       "stern": (-np.deg2rad(7), np.deg2rad(7)), "rudder": (-np.deg2rad(7), np.deg2rad(7)),
+                       "rpm1": (-g.rpm_max, g.rpm_max), "rpm2": (-g.rpm_max, g.rpm_max)}
+        self.x = np.zeros(13)
+        self.act = dict(vbs=50.0, lcg=50.0, stern=0.0, rudder=0.0, rpm1=0.0, rpm2=0.0)
+
+    def reset(self, x, y, z, yaw_deg=0.0, vbs=50.0, lcg=50.0):
+        h = math.radians(yaw_deg) / 2
+        self.x = np.array([x, y, z, math.cos(h), 0, 0, math.sin(h), 0, 0, 0, 0, 0, 0], dtype=float)
+        self.act.update(vbs=vbs, lcg=lcg, stern=0.0, rudder=0.0, rpm1=0.0, rpm2=0.0)
+
+    def advance(self, cmd, duration):
+        n = max(1, int(round(duration / self.dt)))
+        for _ in range(n):
+            for k in ACT_KEYS:
+                lo, hi = self.limits[k]
+                target = min(max(float(cmd[k]), lo), hi)
+                step = self.rates[k] * self.dt
+                self.act[k] += min(max(target - self.act[k], -step), step)
+            u = np.array([self.act[k] for k in ACT_KEYS])
+            self.x = np.array(self._rk4(self.x, u)).ravel()
+            q = self.x[3:7]
+            self.x[3:7] = q / np.linalg.norm(q)
+
+
+# ---------------------------------------------------------------- run
+
+def load_path(name_or_file):
+    f = os.path.join(PATH_DIR, PATHS[name_or_file]) if name_or_file in PATHS else os.path.expanduser(name_or_file)
+    rows = np.loadtxt(f, delimiter=",", skiprows=1)
+    out = np.zeros((rows.shape[0], 19))
+    out[:, : min(13, rows.shape[1])] = rows[:, :13]
+    out[:, 13] = 50.0   # as the action server fills them
+    out[:, 14] = 50.0
+    return out
+
+
+def load_walls(platform_file):
+    if platform_file and os.path.exists(os.path.expanduser(platform_file)):
+        import yaml
+        with open(os.path.expanduser(platform_file)) as f:
+            return yaml.safe_load(f).get("walls", TANK_WALLS)
+    return TANK_WALLS
+
+
+def euler_deg(q):
+    w, x, y, z = q
+    roll = math.degrees(math.atan2(2 * (w * x + y * z), 1 - 2 * (x * x + y * y)))
+    pitch = math.degrees(math.asin(max(-1.0, min(1.0, 2 * (w * y - z * x)))))
+    yaw = math.degrees(math.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z)))
+    return roll, pitch, yaw
+
+
+def run(spec):
+    """Run one closed-loop simulation. spec keys: name, path, overrides,
+    config, thrust_scale, plant_params, plant_rates, start, timeout,
+    plant_dt, out, platform, interp, plot. Returns the summary dict."""
+    from smarc_modelling.control.mpcc_config import load_config
+    from smarc_modelling.control.mpcc_controller import TRACE_HEADER, MPCCController
+
+    name = spec.get("name", "run")
+    path_name = str(spec.get("path", "360"))
+    cfg = load_config(spec.get("config"), spec.get("overrides") or [])
+    walls = load_walls(spec.get("platform", DEFAULT_PLATFORM))
+    interp = tuple(spec.get("interp") or PATH_INTERP.get(path_name, ("cubic", "cubic", "cubic")))
+    step = float(cfg["ocp"]["step"])
+    timeout = float(spec.get("timeout", 370.0))
+    out = spec.get("out") or os.path.join(
+        os.path.expanduser("~/dev/traces/pysim"),
+        f"{name}_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}")
+    os.makedirs(out, exist_ok=True)
+
+    t_wall0 = time.time()
+    logs = []
+    ctrl = MPCCController(cfg, walls=walls, rate=step, interpolators=interp,
+                          log=lambda lvl, msg: logs.append((lvl, msg)) if lvl == "warn" else None)
+    t_setup = time.time() - t_wall0
+    path = load_path(path_name)
+    ctrl.set_path(path)
+
+    plant = Plant(make_plant_params(float(spec.get("thrust_scale", 1.0)), spec.get("plant_params") or []),
+                  dt=float(spec.get("plant_dt", 0.01)), rates=spec.get("plant_rates"))
+    sx, sy, sz, syaw = spec.get("start", DEFAULT_START)
+    plant.reset(sx, sy, sz, syaw)
+
+    trace_f = open(os.path.join(out, "trace.csv"), "w", newline="")
+    tw = csv.writer(trace_f)
+    tw.writerow(TRACE_HEADER)
+    plant_rows = []
+    statuses, solve_times, completed, t = [], [], False, 0.0
+    t_loop0 = time.time()
+    while t < timeout:
+        x13 = plant.x.copy()
+        res = ctrl.step(x13, plant.act["vbs"], plant.act["lcg"], trace_time=lambda: (t, t_wall0 + t))
+        cmd = res.command if res.command is not None else NEUTRAL
+        statuses.append(res.status)
+        solve_times.append(res.solve_time)
+        if res.trace_row is not None:
+            tw.writerow(res.trace_row)
+        roll, pitch, yaw = euler_deg(x13[3:7])
+        plant_rows.append([t] + list(x13) + [roll, pitch, yaw] + [plant.act[k] for k in ACT_KEYS]
+                          + [float(cmd[k]) for k in ACT_KEYS] + [ctrl.theta, res.status])
+        if res.completed:
+            completed = True
+            break
+        plant.advance(cmd, step)
+        t += step
+    trace_f.close()
+    t_run = time.time() - t_loop0
+
+    P = np.array(plant_rows)
+    cols = (["t", "x", "y", "z", "qw", "qx", "qy", "qz", "u", "v", "w", "p", "q", "r",
+             "roll_deg", "pitch_deg", "yaw_deg"] + [f"act_{k}" for k in ACT_KEYS]
+            + [f"cmd_{k}" for k in ACT_KEYS] + ["theta", "status"])
+    with open(os.path.join(out, "plant.csv"), "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(cols)
+        w.writerows(P.tolist())
+
+    summary = summarize(P, cols, ctrl, completed, statuses, solve_times, step)
+    summary.update(name=name, path=path_name, walls=walls, thrust_scale=float(spec.get("thrust_scale", 1.0)),
+                   overrides=list(spec.get("overrides") or []), plant_params=list(spec.get("plant_params") or []),
+                   wall_time_s=round(t_run, 1), setup_time_s=round(t_setup, 1), out=out)
+    with open(os.path.join(out, "summary.json"), "w") as f:
+        json.dump(summary, f, indent=1)
+    if spec.get("plot", True):
+        plot(P, cols, ctrl, summary, os.path.join(out, "plot.png"))
+    return summary
+
+
+def summarize(P, cols, ctrl, completed, statuses, solve_times, step):
+    c = {k: i for i, k in enumerate(cols)}
+    pos = P[:, [c["x"], c["y"], c["z"]]]
+    # Distance to the spline, densely sampled.
+    s = np.linspace(0.0, ctrl.theta_total, 4000)
+    sp = np.column_stack((ctrl._spl_x(s), ctrl._spl_y(s), ctrl._spl_z(s)))
+    d = np.array([np.sqrt(((sp - p) ** 2).sum(1)).min() for p in pos])
+    st = np.array(statuses)
+    lim = {}
+    tv = np.deg2rad(7)
+    for k, (lo, hi) in {"vbs": (0, 100), "lcg": (0, 100), "stern": (-tv, tv), "rudder": (-tv, tv),
+                        "rpm1": tuple(ctrl.cfg["bounds"]["rpm"]), "rpm2": tuple(ctrl.cfg["bounds"]["rpm"])}.items():
+        a = P[:, c[f"act_{k}"]]
+        tol = 0.01 * (hi - lo)
+        lim[k] = round(float(np.mean((a <= lo + tol) | (a >= hi - tol))), 3)
+    theta = P[:, c["theta"]]
+    # Longest interval over which theta advanced less than 0.1 m.
+    n10 = int(round(10.0 / step))
+    stall = 0.0
+    j = 0
+    for i in range(len(theta)):
+        while theta[i] - theta[j] > 0.1:
+            j += 1
+        stall = max(stall, (i - j) * step)
+    pitch = P[:, c["pitch_deg"]]
+    joined = np.flatnonzero(d < 0.1)
+    d_joined = d[joined[0]:] if joined.size else d
+    return dict(
+        completed=bool(completed),
+        time_s=round(float(P[-1, c["t"]]), 1),
+        progress=f"{ctrl.theta:.2f}/{ctrl.theta_total:.2f}",
+        end_dist_m=round(float(np.linalg.norm(pos[-1] - sp[-1])), 2),
+        max_cross_track_m=round(float(d.max()), 3),
+        max_cross_track_joined_m=round(float(d_joined.max()), 3),
+        mean_cross_track_m=round(float(d.mean()), 3),
+        frac_outside_tube=round(float(np.mean(d > ctrl.cfg["addons"]["track_tube"]["radius"])), 3),
+        depth_range_m=[round(float(pos[:, 2].min()), 2), round(float(pos[:, 2].max()), 2)],
+        pitch_range_deg=[round(float(pitch.min()), 1), round(float(pitch.max()), 1)],
+        mean_pitch_deg=round(float(pitch.mean()), 1),
+        frac_reverse=round(float(np.mean(P[:, c["u"]] < -0.02)), 3),
+        solver_fail_frac=round(float(np.mean(st != 0)), 4),
+        solve_time_p95_ms=round(1000 * float(np.percentile(solve_times, 95)), 1),
+        frac_solve_over_100ms=round(float(np.mean(np.array(solve_times) > 0.1)), 4),
+        frac_at_limit=lim,
+        lcg_mean=round(float(P[:, c["act_lcg"]].mean()), 1),
+        longest_stall_s=round(stall, 1),
+        ticks=len(P),
+    )
+
+
+def plot(P, cols, ctrl, summary, fname):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    c = {k: i for i, k in enumerate(cols)}
+    t = P[:, c["t"]]
+    s = np.linspace(0.0, ctrl.theta_total, 600)
+    fig = plt.figure(figsize=(14, 11), layout="constrained")
+    gs = fig.add_gridspec(4, 2)
+    ax = fig.add_subplot(gs[0:2, 0])
+    ax.plot(ctrl._spl_y(s), ctrl._spl_x(s), color="0.6", lw=2, label="path")
+    ax.plot(P[:, c["y"]], P[:, c["x"]], color="C0", lw=1.2, label="vehicle")
+    ax.plot(P[0, c["y"]], P[0, c["x"]], "o", color="C0")
+    ax.set_xlabel("y (m, starboard)")
+    ax.set_ylabel("x (m)")
+    ax.set_title("Top view")
+    W = summary.get("walls", TANK_WALLS)
+    ax.plot([W["y"][0], W["y"][1], W["y"][1], W["y"][0], W["y"][0]],
+            [W["x"][0], W["x"][0], W["x"][1], W["x"][1], W["x"][0]], color="k", lw=0.8, label="tank walls")
+    ax.set_xlim(W["y"][0] - 0.2, W["y"][1] + 0.2)
+    ax.set_ylim(W["x"][0] - 0.2, W["x"][1] + 0.2)
+    ax.set_aspect("equal")
+    ax.legend(loc="best", frameon=False)
+    ax = fig.add_subplot(gs[0:2, 1])
+    ax.plot(s, ctrl._spl_z(s), color="0.6", lw=2, label="path (vs arc length)")
+    ax.plot(P[:, c["theta"]], P[:, c["z"]], color="C0", lw=1.2, label="vehicle (vs its progress)")
+    ax.invert_yaxis()
+    ax.set_xlabel("arc length / progress theta (m)")
+    ax.set_ylabel("depth z (m)")
+    ax.set_title("Side view")
+    ax.legend(loc="best", frameon=False)
+    panels = [
+        (gs[2, 0], [("act_vbs", "VBS"), ("act_lcg", "LCG")], "%"),
+        (gs[2, 1], [("pitch_deg", "pitch"), ("yaw_deg", "yaw")], "deg"),
+        (gs[3, 0], [("act_stern", "stern"), ("act_rudder", "rudder")], "rad"),
+        (gs[3, 1], [("act_rpm1", "rpm1"), ("act_rpm2", "rpm2"), ("u", "u x1000")], "rpm"),
+    ]
+    for g, series, unit in panels:
+        ax = fig.add_subplot(g)
+        for k, lab in series:
+            y = P[:, c[k]] * (1000 if k == "u" else 1)
+            ax.plot(t, y, lw=1, label=lab)
+        ax.set_ylabel(unit)
+        ax.set_xlabel("t (s)")
+        ax.legend(loc="best", frameon=False, fontsize=8)
+    fig.suptitle(f"{summary['name']}: path {summary['path']}, completed={summary['completed']}, "
+                 f"t={summary['time_s']} s, max xtrack={summary['max_cross_track_m']} m, "
+                 f"fails={summary['solver_fail_frac']:.1%}")
+    fig.savefig(fname, dpi=90)
+    plt.close(fig)
+
+
+# ---------------------------------------------------------------- batch
+
+def _run_safe(spec):
+    try:
+        return run(spec)
+    except Exception as exc:  # keep the batch going
+        import traceback
+        return dict(name=spec.get("name"), error=f"{exc}", traceback=traceback.format_exc())
+
+
+def prebuild(specs):
+    """Build each distinct solver once, serially, before workers load them."""
+    from smarc_modelling.control.control import NMPC
+    from smarc_modelling.control.mpcc_config import load_config
+    from smarc_modelling.vehicles.SAM_casadi import SAM_casadi
+    seen = set()
+    for sp in specs:
+        cfg = load_config(sp.get("config"), sp.get("overrides") or [])
+        n = NMPC(SAM_casadi(dt=cfg["ocp"]["step"]), cfg["ocp"]["step"], cfg["ocp"]["horizon"], False, config=cfg)
+        d = n.export_dir()
+        if d not in seen:
+            seen.add(d)
+            libs = ("libacados_ocp_solver_SAM_equation_system.so", "libacados_sim_solver_SAM_equation_system.so")
+            if not all(os.path.exists(os.path.join(d, f)) for f in libs):
+                n.setup()
+
+
+SUMMARY_COLS = ["name", "completed", "time_s", "progress", "end_dist_m", "max_cross_track_joined_m", "frac_outside_tube",
+                "depth_range_m", "pitch_range_deg", "mean_pitch_deg", "lcg_mean", "frac_reverse",
+                "solver_fail_frac", "longest_stall_s", "wall_time_s"]
+
+
+def table(summaries):
+    lines = ["| " + " | ".join(SUMMARY_COLS + ["at limit (vbs/lcg/stern/rudder/rpm1/rpm2)"]) + " |",
+             "|" + "---|" * (len(SUMMARY_COLS) + 1)]
+    for s in summaries:
+        if "error" in s:
+            lines.append(f"| {s['name']} | ERROR: {s['error']} |")
+            continue
+        lim = "/".join(f"{s['frac_at_limit'][k]:.2f}" for k in ACT_KEYS)
+        lines.append("| " + " | ".join(str(s[k]) for k in SUMMARY_COLS) + f" | {lim} |")
+    return "\n".join(lines)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--path", default="360", help=f"{', '.join(PATHS)} or a CSV file (x,y,z,q0..q3,...)")
+    ap.add_argument("--name", default=None)
+    ap.add_argument("--config", default=None, help="MPCC config file merged over the default")
+    ap.add_argument("-o", "--override", action="append", default=[], help="config override a.b.c=value")
+    ap.add_argument("--thrust-scale", type=float, default=1.0, help="plant thrust multiplier")
+    ap.add_argument("--plant-param", action="append", default=[], help="plant SAMParams group.name=value")
+    ap.add_argument("--plant-dt", type=float, default=0.01)
+    ap.add_argument("--start", type=float, nargs=4, default=DEFAULT_START, metavar=("X", "Y", "Z", "YAW_DEG"))
+    ap.add_argument("--timeout", type=float, default=370.0, help="sim seconds")
+    ap.add_argument("--interp", nargs=3, default=None, metavar=("X", "Y", "Z"))
+    ap.add_argument("--platform", default=DEFAULT_PLATFORM, help="platform file (for the tank walls)")
+    ap.add_argument("--out", default=None)
+    ap.add_argument("--no-plot", action="store_true")
+    ap.add_argument("--batch", default=None, help="YAML batch file")
+    ap.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 2) - 2))
+    a = ap.parse_args(argv)
+
+    if a.batch:
+        import yaml
+        from multiprocessing import get_context
+        with open(a.batch) as f:
+            b = yaml.safe_load(f)
+        stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        root = a.out or os.path.expanduser(f"~/dev/traces/pysim/batch_{stamp}")
+        specs = []
+        for r in b["runs"]:
+            sp = copy.deepcopy(b.get("defaults", {}))
+            sp.update(r)
+            sp["out"] = os.path.join(root, sp["name"])
+            specs.append(sp)
+        prebuild(specs)
+        with get_context("spawn").Pool(a.jobs) as pool:
+            sums = pool.map(_run_safe, specs)
+        os.makedirs(root, exist_ok=True)
+        tab = table(sums)
+        with open(os.path.join(root, "summary.md"), "w") as f:
+            f.write(tab + "\n")
+        with open(os.path.join(root, "summaries.json"), "w") as f:
+            json.dump(sums, f, indent=1)
+        print(tab)
+        print(f"\n{root}")
+        return 0
+
+    spec = dict(name=a.name or f"{a.path}", path=a.path, config=a.config, overrides=a.override,
+                thrust_scale=a.thrust_scale, plant_params=a.plant_param, plant_dt=a.plant_dt,
+                start=a.start, timeout=a.timeout, interp=a.interp, platform=a.platform, out=a.out,
+                plot=not a.no_plot)
+    s = run(spec)
+    print(table([s]))
+    print(json.dumps(s, indent=1))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
