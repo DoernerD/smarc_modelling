@@ -2,6 +2,9 @@
 # -*- coding: utf-8 -*-
 
 """
+DEPRECATED: SAM_PIML is unmaintained and its equations are not kept in step with
+   the maintained model. Use smarc_modelling.vehicles.SAM_casadi instead.
+
 SAM.py:
 
    Class for the SAM (Small and Affordable Maritime) cylinder-shaped autonomous underwater vehicle (AUV),
@@ -54,6 +57,15 @@ Author:     Omid Mirzaeedodangeh
 
 Refactored: David Doerner
 """
+
+import warnings
+
+warnings.warn(
+    "smarc_modelling.vehicles.SAM_PIML is deprecated and unmaintained; "
+    "use smarc_modelling.vehicles.SAM_casadi instead.",
+    DeprecationWarning,
+    stacklevel=2,
+)
 
 import numpy as np
 import math
