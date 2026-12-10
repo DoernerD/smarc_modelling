@@ -542,13 +542,18 @@ class SAM_casadi:
         Calculated the mass matrix M
         """
 
-        # Rigid-body mass matrix expressed in CO
-        diagonal_mass = ca.vertcat(self.m, self.m, self.m)
-        m_diag = ca.diag(diagonal_mass)
-
-        # Rigid-body mass matrix with total inertia in CO
-        MRB_CO = ca.diagcat(m_diag, self.J_total)
-        self.MRB = MRB_CO
+        # Rigid-body mass matrix about CO with CG coupling
+        # (Fossen 2021, eq. 3.44):
+        #   MRB = [[m I3, -m S(r_g)], [m S(r_g), I_CO]]
+        # J_total is already about CO: each component's inertia is shifted
+        # from its own CG with the parallel-axis term (update_inertias), so
+        # no further -m S(r_g)^2 is added here.
+        S_rg = skew_symmetric_ca(self.p_OG_O)
+        m_I3 = self.m * ca.DM.eye(3)
+        self.MRB = ca.vertcat(
+            ca.horzcat(m_I3, -self.m * S_rg),
+            ca.horzcat(self.m * S_rg, self.J_total),
+        )
 
         # Added moment of inertia in roll: A44 = r44 * Ix
         MA_44 = self.r44 * self.J_total[0, 0]
