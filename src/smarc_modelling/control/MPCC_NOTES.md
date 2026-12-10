@@ -1,0 +1,102 @@
+# MPCC formulation notes
+
+Design facts and reverted experiments that used to live in long comments in
+`control.py` and `sam_diving_controller/controllers/DiveControllerMPC.py`.
+The step-by-step tuning history (which value came after which, and why) is in
+git: see `git log -p` on both files before 2026-12-10, in particular
+smarc_modelling `0db4121` and smarc2 `1d897dcc`.
+
+All observations below were made in the Unity sim with the model **before**
+the handoff-02 fixes (wrong stern sign, 79 mm CG height), mostly on
+`gentle_dive_test_wide_2*`. They explain the current structure; they are not
+evidence about the fixed model.
+
+## Two tangents
+
+- `t_hat` (lookahead tangent, `addons.lookahead_tangent.distance` ahead of
+  `theta_hat`) feeds every cost residual. `t_local_hat` (tangent at
+  `theta_hat`) feeds only the track tube.
+- Feeding the lookahead tangent into the tube let the vehicle sit far from the
+  spline on curves while satisfying the tube, because the perpendicular was
+  measured to a line pointing off-path.
+- Feeding the local tangent into the attitude/sync residuals was tried and
+  reverted: the hairpin's 180 deg yaw change could no longer be spread over
+  enough arc length to stay below rudder saturation, it produced tail-first
+  cruising on the return leg, and a transient reverse surge at the start of the
+  dive.
+- Long lookahead distances (2.0, 1.0 m) made the yaw reference swing to the
+  next leg while the vehicle was still on the straight dive (premature
+  rotation; rudder steering against the coming turn). 0.3 m keeps the
+  lookahead inside the dive approach.
+- The lookahead tangent is used only if it does not point backwards relative to
+  the local one (`dot > 0`); at sharp reversals the local tangent is used.
+- The tube on the local tangent has an error of order
+  curvature * (theta - theta_hat)^2; the trace columns `e_c_local`,
+  `path_dist_actual`, `track_h_*` and `theta_pred_minus_hat_max` exist to see it.
+
+## Residual design
+
+- **Heading** is `atan2(cross, dot)` of the horizontal projections: one basin,
+  maximum cost reverse-aligned. A direction-symmetric form (`sin(yaw_err)`)
+  plus a forward-bias weight was tried: it gives two zero-cost basins separated
+  by a ridge at +/-90 deg, the SQP warm start picks one at random (270 deg
+  over-rotation on the return leg, or no pivot), and the ridge only disappears
+  when the bias weight >= heading/2, which makes K-turns prohibitively
+  expensive. Sharp turns should be shaped in the trajectory instead.
+- **Pitch** residual multiplies the nose pitch by a smooth `sign(cos_align)`,
+  so a descending path driven tail-first asks for nose up.
+- **Speed sync** `v_theta - u*cos_align` is signed. It has a second minimum at
+  u < 0 when reverse-aligned: a transient over-rotation past 90 deg can trap
+  the solver in reverse (rudder authority flips with u). Seen: yaw error -113
+  deg, full reverse, 17 s, 1.27 m off path. The magnitude form removes the trap
+  but also the forward preference. A direction flag per path segment was the
+  suggested fix.
+- **Rudder/stern angle** penalties are on the raw deflection. An earlier form
+  gated them by `exp(-3 rpm^2/rpm_dz^2)` (no penalty at low RPM); at cruise RPM
+  that removed the penalty and the rudder parked at +/-7 deg.
+- **Yaw-rate** penalty: too high (30) creates "hold a wrong heading" equilibria
+  (yaw error stable at -144 deg); too low lets a runaway over-rotation grow.
+  20 was the last compromise; the next knob suggested was the rudder rate
+  weight, not this one.
+
+## Reverted experiments (no trace left in the code)
+
+- **Gated anti-reverse residual** `straight_gate * max(0, -u)`, weight 100:
+  no observable effect on reverse during the dive.
+- **LCG-to-neutral trim attractor** `(lcg - 50) * gate_flat` and a
+  pitch-toward-zero residual, `gate_flat = 1/(1 + K t_z^2)`, aimed at the LCG
+  parking forward and the surge-coupled depth oscillation:
+  - ungated, weight 0.02 and 0.05: LCG still parked at 95;
+  - gate on horizontal tangent, weights 0.5 / 5000: fought the dive, no descent;
+  - `gate_flat` with K = 200, weights 0.5 / 5000: no dive-fighting, but no
+    measurable improvement of the LCG parking.
+  Suggested instead: a depth-hold mode routing depth through VBS, or pitch
+  toward zero everywhere with contour/lag doing the path tracking.
+
+## Couplings between settings
+
+- `bounds.surge[1]` is also the v_theta upper bound and caps the lookahead
+  propagation speed. Asymmetric surge bounds (e.g. +0.3/-0.4) biased the
+  solver toward reverse.
+- `progress.v_target` near `bounds.surge[1]` leaves no headroom; this was
+  chosen to make end-of-path braking clean.
+- The progress-speed floor and the forward-only ratchet were both added after
+  stalls where v_theta collapsed to 0 and the reference geometry froze. The
+  lookahead runs at `v_target`, not at the solver's v_theta, for the same
+  reason (with v_theta at the floor the whole horizon sat inside the pivot).
+- The projection window is symmetric around the last theta; a forward-only
+  2 m window let the 1-D search jump to another branch of the spline at tight
+  pivots (phantom 1 m theta jumps).
+- `addons.end_speed_ramp` (stage targets ramp to `floor`) and
+  `progress.terminal_v_theta` are set equal on purpose: a stage target of 0
+  against a terminal target of 0.1 produced a 0.05 m/s creep equilibrium at
+  the goal; a terminal target of 0 made the solver plan zero RPM 3 s early.
+- The brake funnel with `a_brake = 0.01`, `d_eps = 0.5` caps surge at
+  `sqrt(2 a (d + d_eps))`: 0.1 m/s at the goal, 0.4 m/s from about 7.5 m out.
+  (The old comment described `a_brake = 0.1`, which bites only in the last
+  0.3 m; the code value 0.01 bites much earlier.)
+- The RPM deadzone at 50 rpm is effectively inactive; it was 300 on the real
+  vehicle, where it made small positive RPM expensive enough that the vehicle
+  coasted to a stop short of the goal in the sim.
+- `bounds.position_box` is a soft box with penalties up to 1e9; once the
+  vehicle is outside it, these penalties dominate every other cost.

@@ -1,0 +1,158 @@
+# MPCC controller configuration (SAM path following).
+#
+# Loaded at start by the ROS node (sam_diving_controller) and by the Python
+# closed-loop simulation (smarc_modelling.control.closed_loop_sim). The values
+# below reproduce the controller as of 2026-12-10 (smarc_modelling fe66147,
+# smarc2 1d897dcc). The tuning history behind them is in git.
+#
+# [R] = changing it needs a solver rebuild (new generated code). The build
+#       directory is keyed by these settings, so a changed [R] value builds a
+#       new solver once and never overwrites another configuration's build.
+# Everything else is applied at run time to the loaded solver.
+#
+# Units: m, s, rad unless a key says _deg. Rates are per second.
+# VBS and LCG are in percent of travel.
+
+ocp:                                  # [R] whole section
+  horizon: 45                         # stages; prediction time = horizon * step
+  step: 0.1                           # s; also the control period and the plant-prediction integrator step
+  solver:
+    qp_solver: PARTIAL_CONDENSING_HPIPM
+    hpipm_mode: ROBUST
+    hessian_approx: GAUSS_NEWTON
+    integrator_type: ERK
+    sim_method_newton_iter: 2
+    nlp_solver_type: SQP_RTI
+    nlp_solver_max_iter: 1
+    tol: 1.0e-6
+    qp_tol: 1.0e-6
+    globalization: MERIT_BACKTRACKING
+    levenberg_marquardt: 1.0e-2
+  smooth_sign_eps: 1.0e-4             # regulariser of sign(cos_align) in the pitch residual
+  goal_dist_eps: 1.0e-4               # regulariser under the sqrt of the brake-funnel goal distance
+
+# Stage cost weights (diagonal of W). Residual order is fixed by the formulation.
+weights:
+  contour_x: 700.0                    # cross-track error, x component
+  contour_y: 700.0                    # cross-track error, y component
+  contour_z: 1500.0                   # cross-track error, z component
+  lag: 80.0                           # along-track error
+  progress_speed: 50.0                # (v_theta - target)^2; target set per stage, see progress
+  heading: 300.0                      # yaw error to the path tangent (atan2 form)
+  pitch: 1000.0                       # pitch error to the path tangent
+  speed_sync: 120.0                   # v_theta - u*cos(align)
+  rudder_angle: 500.0                 # rudder deflection
+  stern_angle: 200.0                  # stern deflection
+  yaw_rate: 20.0                      # body yaw rate r
+  terminal_heave: 50.0                # terminal stage only: heave velocity w
+
+# Control-rate weights (stage cost on u).
+rate_weights:
+  vbs: 5.0e-4
+  lcg: 2.0e-3
+  stern: 5.0e-1
+  rudder: 2.0
+  rpm1: 1.0e-8
+  rpm2: 1.0e-8
+  delta_v_theta: 1.0
+
+bounds:
+  rate:                               # hard limits on the control rates
+    vbs: 200.0                        # %/s
+    lcg: 50.0                         # %/s
+    thrust_vector: 0.5                # rad/s, stern and rudder
+    delta_v_theta: 0.5                # m/s^2, progress acceleration
+  surge: [-0.4, 0.4]                  # m/s, soft; the upper value is also the v_theta and lookahead-speed limit
+  vbs: [0.0, 100.0]
+  lcg: [0.0, 100.0]
+  thrust_vector_deg: 7.0              # +/- stern and rudder
+  rpm: [-500.0, 450.0]                # also the RPM estimator and publish clip
+  position_box:
+    # Box on the vehicle centre, derived from the platform's tank walls shrunk by
+    # `margin`, except: x_min sits on the start wall (the wall lock guards it)
+    # and z_min is `surface_z` (above the surface; not a wall).
+    margin: 0.5
+    surface_z: -0.5
+    # The box used until now. It cannot be reproduced by one margin (it needs
+    # 1.0 at x_max, 0.5 at y, 0.3 at z_max), so it overrides the derived box
+    # while set. Set to null to use the walls and the margin.
+    override: {x: [0.0, 8.0], y: [-2.0, 2.0], z: [-0.5, 2.7]}
+
+# Slack penalties on soft constraints: [quadratic Z, linear z], both sides.
+slack:
+  pos_x: [1.0e9, 1.0e7]
+  pos_y: [1.0e7, 1.0e5]
+  pos_z: [1.0e9, 1.0e6]
+  surge: [1.0e6, 1.0e4]
+  brake: [1.0e5, 1.0e3]
+  rpm_deadzone: [200.0, 20.0]
+  track: [1.0e7, 1.0e5]
+  pitch: [1.0e7, 1.0e5]
+
+# Add-ons. Each can be switched off at run time.
+addons:
+  brake_funnel:                       # u^2 <= 2*a_brake*(goal distance along the path + d_eps)
+    enabled: true
+    a_brake: 0.01                     # [R] m/s^2
+    d_eps: 0.5                        # [R] m
+  rpm_deadzone:                       # soft complementarity: rpm = 0 or |rpm| >= rpm
+    enabled: true
+    rpm: 50.0                         # [R]
+  track_tube:                         # soft |cross-track (local tangent)| <= radius
+    enabled: true
+    radius: 0.5
+  pitch_limit:                        # soft |pitch| <= max_deg
+    enabled: true
+    max_deg: 45.0
+  wall_lock:                          # once x >= threshold, raise the box x_min to `min`
+    enabled: true
+    threshold: 1.7
+    min: 1.5
+  depth_lock:                         # once z >= threshold, raise the box z_min to `min`
+    enabled: true
+    threshold: 0.5
+    min: 0.3
+  angle_penalties: {enabled: true}    # weights.rudder_angle and weights.stern_angle
+  yaw_rate_penalty: {enabled: true}   # weights.yaw_rate
+  speed_sync: {enabled: true}         # weights.speed_sync
+  heading_term: {enabled: true}       # weights.heading
+  pitch_term: {enabled: true}         # weights.pitch
+  lookahead_tangent:                  # cost tangent taken `distance` ahead; off = local tangent everywhere
+    enabled: true
+    distance: 0.3                     # m of arc length
+  end_speed_ramp:                     # progress-speed target ramps down over the last `distance` of path
+    enabled: true
+    distance: 1.5                     # m
+    floor: 0.1                        # m/s, lowest ramp target
+  progress_ratchet: {enabled: true}   # theta from projection may not decrease
+  progress_speed_floor:               # v_theta fed back to the solver is at least `value`
+    enabled: true
+    value: 0.1                        # m/s
+
+progress:
+  v_target: 0.3                       # m/s, progress-speed target; also the lookahead propagation speed (capped by surge max)
+  terminal_v_theta: 0.1               # m/s, terminal-stage progress-speed target
+  projection:                         # theta update: bounded 1-D search around the last theta
+    window_min: 0.3                   # m, full window width
+    window_ticks: 10                  # window >= v_theta * step * window_ticks
+    xatol: 1.0e-3
+    maxiter: 50
+
+completion:                           # COMPLETED after `debounce` ticks with all of:
+  near_end: 0.7                       # theta >= path length - near_end
+  speed: 0.12                         # |(u, v, w)| below this
+  position: 1.0                       # distance to the last waypoint below this
+  debounce: 3
+
+init:                                 # first solve of a mission
+  v_theta: 0.1                        # m/s, initial progress speed (state and warm start)
+  rpm_warm: 300.0                     # RPM in the warm start and the RPM estimator
+  delta_v_theta: 0.1                  # warm-start progress acceleration
+  warmup_solves: 5
+
+recovery:                             # on solver failure
+  light_solves: 3                     # extra SQP iterations on the current iterate
+  heavy_solves: 5                     # after a reset and re-seed at the current state
+
+estimator:
+  thrust_vector_clip: 0.122173        # rad; the 6-digit rounding of 7 deg used by the angle estimators until now
