@@ -643,6 +643,10 @@ class NMPC:
         home_dir = os.path.expanduser("~")
         save_dir = os.path.join(home_dir, "acados_generated_code")
         self.ocp.code_export_directory = save_dir
+        # The integrator goes to the same directory. Without this it is
+        # generated into $CWD/c_generated_code, and a launch from another
+        # directory can load a stale integrator or none at all.
+        self.sim.code_export_directory = save_dir
 
         # Make sure the directory exists
         os.makedirs(save_dir, exist_ok=True)
