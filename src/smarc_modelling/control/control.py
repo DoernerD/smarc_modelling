@@ -252,6 +252,15 @@ class NMPC:
         o.qp_tol = float(so["qp_tol"])
         o.globalization = so["globalization"]
         o.levenberg_marquardt = float(so["levenberg_marquardt"])
+        # Optional (absent = acados defaults: 50 QP iterations, cond_N = N).
+        if so.get("qp_solver_iter_max") is not None:
+            o.qp_solver_iter_max = int(so["qp_solver_iter_max"])
+        if so.get("sim_method_num_steps") is not None:
+            # RK4 sub-steps per stage. One RK4 step of 0.3 s is unstable for
+            # this model with roll excited (QP NaN); 0.2 s with one step is fine.
+            o.sim_method_num_steps = int(so["sim_method_num_steps"])
+        if so.get("qp_solver_cond_N") is not None:
+            o.qp_solver_cond_N = int(so["qp_solver_cond_N"])
 
     # ---------------- path-mode formulation ----------------
 

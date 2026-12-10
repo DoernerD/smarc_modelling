@@ -352,6 +352,8 @@ def run_area(spec, cfg):
                    start=list(spec.get("start") or AREA_START), walls=walls,
                    fail_windows=[list(w) for w in fail_windows], warnings=len(logs),
                    wall_time_s=round(t_run, 1), setup_time_s=round(t_setup, 1), out=out)
+    with open(os.path.join(out, "warnings.txt"), "w") as f:
+        f.writelines(f"{m}\n" for _, m in logs)
     with open(os.path.join(out, "summary.json"), "w") as f:
         json.dump(summary, f, indent=1)
     if spec.get("plot", True):

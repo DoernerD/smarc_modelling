@@ -217,6 +217,15 @@ class ControllerBase:
                     if status == 0:
                         self._loginfo(f"Heavy recovery after {attempt + 1} re-solves")
                         break
+                # A reseeded solve is the first RTI iterate from a cold guess:
+                # it does not hand control back. Neutral on this tick; resume
+                # after resume_successes consecutive good solves (this one
+                # counts as the first).
+                self.fail_count += 1
+                self.ctrl_state = RESUMING
+                self.resume_count = 1 if status == 0 else 0
+                self._need_reseed = status != 0
+                return status, False
         if status != 0:
             self.fail_count += 1
             self.ctrl_state = RESUMING
