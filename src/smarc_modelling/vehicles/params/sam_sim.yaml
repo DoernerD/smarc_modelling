@@ -1,0 +1,33 @@
+# SAM_casadi parameter set identified on the Unity sim (SMaRCSim_SAM, KTH tank),
+# 2026-12-10, handoff 04. Load with load_params("sim"), controller
+# model_params:=sim, or closed_loop_sim --model-set sim / --plant-set sim.
+# Only values that differ from sam_params.py are listed.
+#
+# Data: ~/dev/traces/sysid/sim_full_20261210 (50 runs, 10 validation).
+# Method and fit quality: identification/report.md next to the runs.
+# Determination (leave-one-run-out range in brackets):
+#   vbs_neutral, cg_x, cg_z, Zw   determined
+#   Xu/Xuu, thrust divisors, Yv   poorly determined (structural mismatch: Unity
+#                                 thrust is linear in rpm, the model's ~ n|n|)
+#   Nr/Nrr                        trade off (corr -0.98); their sum per rate is set
+#   Mq                            poorly determined; Mqq, Yvv, Zww not determined
+#   Kp, Kpp                       not excited (no roll excitation); defaults kept
+#   vbs_dot_max, lcg_dot_max      rate-limit fits to first-order-lag actuators
+identified:
+  vbs_neutral: 49.97                    # [49.93 .. 50.06]
+  p_CSsg_O: [0.75390, 0.0, 0.00656]     # cg_x [0.7539 .. 0.7540], cg_z [0.0063 .. 0.0068]
+  fwd_prop_scaling: 2.449               # [1.98 .. 2.80]
+  rev_prop_scaling: 8.263               # [5.70 .. 9.57]
+  Xu: 3.825                             # [3.2 .. 5.7]
+  Xuu: 41.00                            # [28.6 .. 51.8]
+  Yv: 20.60                             # [12.9 .. 22.1]
+  Yvv: 0.0                              # fitted 3e-20; not determined
+  Zw: 12.61                             # [12.1 .. 12.8]
+  Zww: 7.06                             # [0 .. 24.6]; not determined
+  Mq: 8.013                             # [4.1 .. 9.9]
+  Mqq: 57.8                             # [0 .. 143]; not determined
+  Nr: 2.643                             # [0.2 .. 7.3]
+  Nrr: 24.31                            # [0 .. 46.3]
+geometry:
+  vbs_dot_max: 10.27                    # %/s; Unity VBS is closer to a 2.9 s first-order lag
+  lcg_dot_max: 58.3                     # %/s; Unity LCG is closer to a 0.87 s first-order lag

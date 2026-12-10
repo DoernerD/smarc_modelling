@@ -26,6 +26,7 @@ Usage:
   python3 -m smarc_modelling.control.closed_loop_sim --path 360
   python3 -m smarc_modelling.control.closed_loop_sim --path straight_dive -o addons.track_tube.enabled=false
   python3 -m smarc_modelling.control.closed_loop_sim --path 360 --thrust-scale 1.9
+  python3 -m smarc_modelling.control.closed_loop_sim --path 360 --model-set sim --plant-set sim
   python3 -m smarc_modelling.control.closed_loop_sim --batch runs.yaml --jobs 6
 
 Batch file (YAML):
@@ -70,12 +71,13 @@ ACT_KEYS = ["vbs", "lcg", "stern", "rudder", "rpm1", "rpm2"]
 
 # ---------------------------------------------------------------- plant
 
-def make_plant_params(thrust_scale=1.0, param_overrides=()):
-    """SAMParams for the plant. thrust_scale multiplies propeller thrust and
-    torque (divides fwd_prop_scaling and rev_prop_scaling); param_overrides
-    are "group.name=value" strings (e.g. identified.Xuu=60)."""
-    from smarc_modelling.vehicles.sam_params import SAMParams
-    p = SAMParams()
+def make_plant_params(thrust_scale=1.0, param_overrides=(), param_set=None):
+    """SAMParams for the plant: the parameter set `param_set` (default | sim |
+    file, see sam_params.load_params), then thrust_scale multiplies propeller
+    thrust and torque (divides fwd_prop_scaling and rev_prop_scaling), then
+    param_overrides, "group.name=value" strings (e.g. identified.Xuu=60)."""
+    from smarc_modelling.vehicles.sam_params import load_params
+    p = load_params(param_set)
     p.identified.fwd_prop_scaling = p.identified.fwd_prop_scaling / thrust_scale
     p.identified.rev_prop_scaling = p.identified.rev_prop_scaling / thrust_scale
     for item in param_overrides:
@@ -163,7 +165,8 @@ def euler_deg(q):
 def run(spec):
     """Run one closed-loop simulation. spec keys: name, path, overrides,
     config, thrust_scale, plant_params, plant_rates, start, timeout,
-    plant_dt, out, platform, interp, plot. Returns the summary dict."""
+    plant_dt, out, platform, interp, plot, model_set (controller's parameter
+    set), plant_set (plant's parameter set). Returns the summary dict."""
     from smarc_modelling.control.mpcc_config import load_config
     from smarc_modelling.control.mpcc_controller import TRACE_HEADER, MPCCController
 
@@ -181,13 +184,14 @@ def run(spec):
 
     t_wall0 = time.time()
     logs = []
-    ctrl = MPCCController(cfg, walls=walls, rate=step, interpolators=interp,
+    ctrl = MPCCController(cfg, walls=walls, rate=step, interpolators=interp, model_params=spec.get("model_set"),
                           log=lambda lvl, msg: logs.append((lvl, msg)) if lvl == "warn" else None)
     t_setup = time.time() - t_wall0
     path = load_path(path_name)
     ctrl.set_path(path)
 
-    plant = Plant(make_plant_params(float(spec.get("thrust_scale", 1.0)), spec.get("plant_params") or []),
+    plant = Plant(make_plant_params(float(spec.get("thrust_scale", 1.0)), spec.get("plant_params") or [],
+                                    spec.get("plant_set")),
                   dt=float(spec.get("plant_dt", 0.01)), rates=spec.get("plant_rates"))
     sx, sy, sz, syaw = spec.get("start", DEFAULT_START)
     plant.reset(sx, sy, sz, syaw)
@@ -229,6 +233,7 @@ def run(spec):
     summary = summarize(P, cols, ctrl, completed, statuses, solve_times, step)
     summary.update(name=name, path=path_name, walls=walls, thrust_scale=float(spec.get("thrust_scale", 1.0)),
                    overrides=list(spec.get("overrides") or []), plant_params=list(spec.get("plant_params") or []),
+                   model_set=spec.get("model_set") or "default", plant_set=spec.get("plant_set") or "default",
                    wall_time_s=round(t_run, 1), setup_time_s=round(t_setup, 1), out=out)
     with open(os.path.join(out, "summary.json"), "w") as f:
         json.dump(summary, f, indent=1)
@@ -354,10 +359,11 @@ def prebuild(specs):
     from smarc_modelling.control.control import NMPC
     from smarc_modelling.control.mpcc_config import load_config
     from smarc_modelling.vehicles.SAM_casadi import SAM_casadi
+    from smarc_modelling.vehicles.sam_params import load_params
     seen = set()
     for sp in specs:
         cfg = load_config(sp.get("config"), sp.get("overrides") or [])
-        n = NMPC(SAM_casadi(dt=cfg["ocp"]["step"]), cfg["ocp"]["step"], cfg["ocp"]["horizon"], False, config=cfg)
+        n = NMPC(SAM_casadi(dt=cfg["ocp"]["step"], params=load_params(sp.get("model_set"))), cfg["ocp"]["step"], cfg["ocp"]["horizon"], False, config=cfg)
         d = n.export_dir()
         if d not in seen:
             seen.add(d)
@@ -392,6 +398,8 @@ def main(argv=None):
     ap.add_argument("--thrust-scale", type=float, default=1.0, help="plant thrust multiplier")
     ap.add_argument("--plant-param", action="append", default=[], help="plant SAMParams group.name=value")
     ap.add_argument("--plant-dt", type=float, default=0.01)
+    ap.add_argument("--model-set", default=None, help="controller model parameter set: default | sim | FILE")
+    ap.add_argument("--plant-set", default=None, help="plant parameter set: default | sim | FILE")
     ap.add_argument("--start", type=float, nargs=4, default=DEFAULT_START, metavar=("X", "Y", "Z", "YAW_DEG"))
     ap.add_argument("--timeout", type=float, default=370.0, help="sim seconds")
     ap.add_argument("--interp", nargs=3, default=None, metavar=("X", "Y", "Z"))
@@ -430,6 +438,7 @@ def main(argv=None):
 
     spec = dict(name=a.name or f"{a.path}", path=a.path, config=a.config, overrides=a.override,
                 thrust_scale=a.thrust_scale, plant_params=a.plant_param, plant_dt=a.plant_dt,
+                model_set=a.model_set, plant_set=a.plant_set,
                 start=a.start, timeout=a.timeout, interp=a.interp, platform=a.platform, out=a.out,
                 plot=not a.no_plot)
     s = run(spec)

@@ -277,6 +277,8 @@ class SAM_casadi:
         self.Kpp = idn.Kpp
         self.Mqq = idn.Mqq
         self.Nrr = idn.Nrr
+        # Linear damping (identified group, default 0 = off)
+        self.lin_damping = [idn.Xu, idn.Yv, idn.Zw, idn.Kp, idn.Mq, idn.Nr]
 
         # Propeller coefficients (identified group)
         self.D_prop = geo.D_prop
@@ -617,14 +619,21 @@ class SAM_casadi:
 
         ax, ay, az = [self.abs_smooth(self.nu_r[i]) for i in range(3)]
         ap, aq, ar = [self.abs_smooth(self.nu_r[i]) for i in range(3, 6)]
-        self.D = ca.diagcat(
+        quad = [
             self.Xuu * ax,
             self.Yvv * ay,
             self.Zww * az,
             self.Kpp * ap,
             self.Mqq * aq,
             self.Nrr * ar,
-        )
+        ]
+        # Linear terms only where set, so that the default (all 0) builds the
+        # exact same expression as the quadratic-only model.
+        diag = [
+            q if (isinstance(c, (int, float)) and c == 0) else c + q
+            for c, q in zip(self.lin_damping, quad)
+        ]
+        self.D = ca.diagcat(*diag)
 
     def abs_smooth(self, x, eps=None):
         eps = self.eps_abs if eps is None else eps

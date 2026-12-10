@@ -29,6 +29,7 @@ from scipy.spatial.transform import Rotation as R
 from smarc_modelling.control.control import NMPC
 from smarc_modelling.control.mpcc_config import load_config
 from smarc_modelling.vehicles.SAM_casadi import SAM_casadi
+from smarc_modelling.vehicles.sam_params import load_params
 
 ACADOS_STATUS = {
     0: "ACADOS_SUCCESS",
@@ -90,7 +91,7 @@ def _noop_log(level, msg):
 class MPCCController:
     def __init__(self, cfg=None, walls=None, build=False, rate=0.1,
                  interpolators=("cubic", "cubic", "cubic"), ref_is_trajectory=True,
-                 log: Callable[[str, str], None] = None):
+                 log: Callable[[str, str], None] = None, model_params=None):
         """
         :param cfg: MPCC config dict (mpcc_config.load_config()); None = default
         :param walls: platform tank walls, for the position box
@@ -99,6 +100,8 @@ class MPCCController:
         :param interpolators: path interpolator per axis, "cubic" or "pchip"
         :param ref_is_trajectory: path following (True) or single-waypoint mode
         :param log: callback(level, message), level in info / warn / info_once
+        :param model_params: the model's parameter set: None or "default"
+            (sam_params.py), "sim" (vehicles/params/sam_sim.yaml) or a file
         """
         self.cfg = load_config() if cfg is None else cfg
         cfg = self.cfg
@@ -127,7 +130,8 @@ class MPCCController:
         self._completion_debounce_required = cfg["completion"]["debounce"]
         self._completion_debounce_count = 0
 
-        sam = SAM_casadi(dt=self._dt)
+        self.model_params = model_params or "default"
+        sam = SAM_casadi(dt=self._dt, params=load_params(model_params))
         self.N_horizon = int(cfg["ocp"]["horizon"])
         self.mpc_rate = float(cfg["ocp"]["step"])
         self.nmpc = NMPC(sam, self.mpc_rate, self.N_horizon, update_solver_settings=build,

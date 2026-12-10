@@ -24,6 +24,7 @@ Every field carries a one-line source note in its metadata; print them with
 `describe(SAMParams())`.
 """
 
+import os
 from dataclasses import dataclass, field, fields, is_dataclass
 
 import numpy as np
@@ -97,6 +98,14 @@ class Identified:
     Kpp: float = _p(40.0, "roll quadratic damping; hand-fitted to old model, STALE")
     Mqq: float = _p(150.0, "pitch quadratic damping; hand-fitted to old model, STALE")
     Nrr: float = _p(150.0, "yaw quadratic damping; hand-fitted to old model, STALE")
+    # Linear damping, added to the quadratic terms: D_ii = c_i + c_ii |nu_i|.
+    # Default 0: the model is then exactly the quadratic-only model.
+    Xu: float = _p(0.0, "surge linear damping (N s/m); 0 = off")
+    Yv: float = _p(0.0, "sway linear damping (N s/m); 0 = off")
+    Zw: float = _p(0.0, "heave linear damping (N s/m); 0 = off")
+    Kp: float = _p(0.0, "roll linear damping (N m s); 0 = off")
+    Mq: float = _p(0.0, "pitch linear damping (N m s); 0 = off")
+    Nr: float = _p(0.0, "yaw linear damping (N m s); 0 = off")
     # Propeller open-water coefficients (smooth cubic law, see calculate_propeller_force)
     KT_0: float = _p(0.4566, "thrust coeff at J=0; source unknown, STALE")
     KQ_0: float = _p(0.0700, "torque coeff at J=0; source unknown, STALE")
@@ -135,6 +144,56 @@ def describe(obj, prefix=""):
             val = np.array2string(np.asarray(v), separator=", ") if isinstance(v, np.ndarray) else repr(v)
             lines.append(f"{prefix}{f.name} = {val}  # {f.metadata.get('note', '')}")
     return lines
+
+
+PARAMS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "params")
+
+
+def params_path(name):
+    """Path of a named parameter set (vehicles/params/sam_<name>.yaml), or
+    `name` itself if it is a file."""
+    if os.path.isfile(os.path.expanduser(name)):
+        return os.path.expanduser(name)
+    path = os.path.join(PARAMS_DIR, f"sam_{name}.yaml")
+    if not os.path.isfile(path):
+        raise FileNotFoundError(f"no parameter set '{name}' ({path})")
+    return path
+
+
+def apply_overrides(params, overrides):
+    """Set fields from a nested dict {group: {name: value}}. Unknown groups or
+    names raise; arrays keep their shape."""
+    for group, values in (overrides or {}).items():
+        obj = getattr(params, group, None)
+        if obj is None or not is_dataclass(obj):
+            raise KeyError(f"no parameter group '{group}'")
+        for name, value in values.items():
+            if not hasattr(obj, name):
+                raise KeyError(f"no parameter {group}.{name}")
+            old = getattr(obj, name)
+            if isinstance(old, np.ndarray):
+                value = np.array(value, float).reshape(old.shape)
+            elif isinstance(old, int) and not isinstance(old, bool):
+                value = int(value)
+            else:
+                value = float(value)
+            setattr(obj, name, value)
+    return params
+
+
+def load_params(name=None):
+    """SAMParams for a parameter set: None or "default" = the defaults in this
+    file; "sim" = vehicles/params/sam_sim.yaml; or a YAML file path. A set
+    file holds only the values that differ from the defaults, under their
+    group names (identified:, geometry:, ...)."""
+    p = SAMParams()
+    if name in (None, "", "default"):
+        return p
+    import yaml
+    with open(params_path(name)) as f:
+        data = yaml.safe_load(f) or {}
+    data = {k: v for k, v in data.items() if k in ("geometry", "derived", "identified", "numerics")}
+    return apply_overrides(p, data)
 
 
 if __name__ == "__main__":
