@@ -44,7 +44,7 @@ class Geometry:
     g: float = _p(9.81, "gravity (m/s^2)")
 
     # Frames
-    p_OC_O: np.ndarray = _p([-0.75, 0.0, 0.06], "CO -> frame C (m), [MR]: C at stern end of shaft. z=0.06 is a legacy value contradicting [MR] (z=0)")
+    p_OC_O: np.ndarray = _p([-0.75, 0.0, 0.0], "CO -> frame C (m), [MR]: C at stern end of shaft, on the symmetry axis")
     p_OB_O: np.ndarray = _p([0.0, 0.0, 0.0], "CO -> centre of buoyancy (m); CB at CO by frame definition [MR]")
 
     # Solid structure (hull and everything that does not move)
@@ -60,16 +60,16 @@ class Geometry:
 
     # LCG
     l_lcg_l: float = _p(0.223, "length of the LCG battery pack (m), [MR]")
-    l_lcg_r: float = _p(0.15, "LCG travel (m); legacy 'longer than in reality', [MR] table says 0.05")
+    l_lcg_r: float = _p(0.05, "LCG travel (m), [MR] table; UNVERIFIED (code has used 0.06, 0.10, 0.15), measure on the vehicle")
     m_lcg: float = _p(2.6, "LCG moving mass (kg); UNVERIFIED, param table says 3.5")
     h_lcg_dim: float = _p(0.08, "LCG pack height/diameter (m), used for its own inertia")
     x_CLcg0: float = _p(0.608, "C -> rear end of LCG travel, x (m); pack centre is l_lcg_l/2 further forward")
-    h_lcg: float = _p(0.130, "LCG vertical offset below midline (m); [MR] says 0.025")
+    h_lcg: float = _p(0.025, "LCG vertical offset below midline (m), [MR] h_lcg")
     lcg_dot_max: float = _p(15.0, "LCG rate limit (%/s), estimate (FIXME in code)")
 
     # Propellers
     n_p: int = _p(2, "number of propellers")
-    p_CTp_T: np.ndarray = _p([[0.03, 0.0, 0.0], [0.04, 0.0, 0.0]], "C -> propeller i in thruster frame (m); legacy, [MR] says [-0.056,0,0], [-0.077,0,0]")
+    p_CTp_T: np.ndarray = _p([[-0.056, 0.0, 0.0], [-0.077, 0.0, 0.0]], "C -> propeller i in thruster frame (m), [MR] l_tp = 0.056, 0.077 behind C")
     D_prop: float = _p(0.14, "propeller diameter (m)")
     rpm_max: float = _p(1525.0, "propeller rpm limit (+/-)")
     rpm_dot_max: float = _p(100.0, "propeller rpm rate limit (rpm/s)")
@@ -78,13 +78,16 @@ class Geometry:
 @dataclass
 class Derived:
     r44: float = _p(0.3, "added roll inertia A44 = r44 * Ix (Fossen 2021, sec. 8.4.2)")
-    inertia_factor: float = _p(10.0, "roll-inertia multiplier; hand-tuned compensation, not physical")
+    inertia_factor: float = _p(1.0, "roll-inertia multiplier; 1 = no compensation (was 10, hand-tuned)")
 
 
 @dataclass
 class Identified:
     vbs_neutral: float = _p(50.0, "VBS input (%) at which W = B; sets B. Assumption, to be checked in the tank")
-    p_CSsg_O: np.ndarray = _p([0.74, 0.0, 0.0], "C -> CG of solid structure (m); legacy value, hand-set")
+    # PLACEHOLDER until the static tank test. Chosen so that at VBS 50 / LCG 50 the
+    # total CG is 7 mm below CB (z) and the vehicle is in level pitch trim (x_G = 0):
+    # p_OSsg = (m * [0, 0, 0.007] - m_vbs p_OVbs - m_lcg p_OLcg) / m_ss, then minus p_OC_O.
+    p_CSsg_O: np.ndarray = _p([0.75400165, 0.0, 0.00381071], "C -> CG of solid structure (m); PLACEHOLDER for z_G = 7 mm, level trim at VBS/LCG 50")
     fwd_prop_scaling: float = _p(5.0, "thrust/torque divisor forward; hand-fitted to old model, STALE")
     rev_prop_scaling: float = _p(10.0, "thrust/torque divisor reverse; hand-fitted to old model, STALE")
     # Quadratic damping D = diag(c_i |nu_i|). Hand-fitted to the old model ('turbo turning'); STALE.

@@ -711,22 +711,18 @@ class SAM_casadi:
             X_i = s * X_fwd + (1 - s) * X_rev
             K_i = s * K_fwd + (1 - s) * K_rev
 
+            # Force along the deflected thruster axis, applied at the
+            # propeller: p_OP = p_OC + C_T2C @ p_CP_T (propellers are behind C).
             F_prop_b = C_T2C @ ca.vertcat(X_i, 0, 0)
-            r_prop_i = C_T2C @ self.propellers.r_t_p_sh[i] - self.p_OC_O
+            r_prop_i = self.p_OC_O + C_T2C @ self.propellers.r_t_p_sh[i]
 
-            # counter-rotation torque (+/-), *no* in-place edits
+            # Moment about CO = r x F, plus the counter-rotation reaction
+            # torque (-1)^i K_i about the body x axis.
             M_prop_i = ca.cross(r_prop_i, F_prop_b) + ca.vertcat(
                 ((-1) ** i) * K_i, 0, 0
             )
 
-            # scale & reorder without mutation
-            # M_scaled = self.thruster_rot_strength * M_prop_i
-            M_scaled = M_prop_i
-
-            yaw, pitch, roll = M_scaled[0], M_scaled[1], M_scaled[2]
-            M_perm = ca.vertcat(roll, pitch, yaw)
-
-            tau_prop += ca.vertcat(F_prop_b, M_perm)
+            tau_prop += ca.vertcat(F_prop_b, M_prop_i)
 
         return tau_prop
 

@@ -1,0 +1,62 @@
+# SAM_casadi model report
+# rpm=400, u0=0.3 m/s, delta_max=7 deg
+
+## Mass, CG (from CO, m) and restoring vector g (at rest, level)
+mass[vbs000_lcg000]                          [ 17.5]
+cg[vbs000_lcg000]                            [-0.0011243,  0,  0.0069588]
+g[vbs000_lcg000]                             [-0,  0,  1.285,  0, -0.193, -0]
+mass[vbs000_lcg050]                          [ 17.5]
+cg[vbs000_lcg050]                            [ 0.00259,  0,  0.0069588]
+g[vbs000_lcg050]                             [-0,  0,  1.285,  0,  0.4446, -0]
+mass[vbs000_lcg100]                          [ 17.5]
+cg[vbs000_lcg100]                            [ 0.0063043,  0,  0.0069588]
+g[vbs000_lcg100]                             [-0,  0,  1.285,  0,  1.082, -0]
+mass[vbs050_lcg000]                          [ 17.631]
+cg[vbs050_lcg000]                            [-0.0036867,  0,  0.007]
+g[vbs050_lcg000]                             [ 0, -0, -0,  0, -0.6376, -0]
+mass[vbs050_lcg050]                          [ 17.631]
+cg[vbs050_lcg050]                            [ 7.4485e-10,  0,  0.007]
+g[vbs050_lcg050]                             [ 0, -0, -0,  0,  1.288e-07, -0]
+mass[vbs050_lcg100]                          [ 17.631]
+cg[vbs050_lcg100]                            [ 0.0036867,  0,  0.007]
+g[vbs050_lcg100]                             [ 0, -0, -0,  0,  0.6377, -0]
+mass[vbs100_lcg000]                          [ 17.762]
+cg[vbs100_lcg000]                            [-0.0062113,  0,  0.0070406]
+g[vbs100_lcg000]                             [ 0, -0, -1.285,  0, -1.082, -0]
+mass[vbs100_lcg050]                          [ 17.762]
+cg[vbs100_lcg050]                            [-0.0025518,  0,  0.0070406]
+g[vbs100_lcg050]                             [ 0, -0, -1.285,  0, -0.4446, -0]
+mass[vbs100_lcg100]                          [ 17.762]
+cg[vbs100_lcg100]                            [ 0.0011077,  0,  0.0070406]
+g[vbs100_lcg100]                             [ 0, -0, -1.285,  0,  0.193, -0]
+
+## Propeller tau at u=0.3 m/s, vbs=50, lcg=50
+tau[straight]                                [ 2.264,  0,  0,  0,  0,  0]
+tau[rudder+7]                                [ 2.254, -0.2768,  0,  0,  0,  0.2076]
+tau[stern+7]                                 [ 2.254,  0,  0.2768,  0,  0.2076,  0]
+tau[reverse]                                 [-2.067,  0,  0,  0,  0,  0]
+tau[prop1_only]                              [ 1.132,  0,  0,  0.02516,  0,  0]
+tau[prop2_only]                              [ 1.132,  0,  0, -0.02516,  0,  0]
+
+## Initial nu_dot at u=0.3 m/s, level, vbs=50, lcg=50
+nu_dot[straight]                             [-0.1232,  0,  0,  0, -4.048e-08,  0]
+nu_dot[rudder+7]                             [-0.1237, -0.008076,  0, -0.000605, -4.048e-08,  0.0653]
+nu_dot[stern+7]                              [-0.1237,  0,  0.008076,  0,  0.06523,  0]
+nu_dot[rest, no input]                       [-2.185e-18,  0,  0,  0, -4.048e-08,  0]
+
+## Steady surge speed (60 s from rest, vbs=50, lcg=50)
+u_ss[rpm=100]                                [ 0.06324]
+u_ss[rpm=200]                                [ 0.1264]
+u_ss[rpm=400]                                [ 0.2237]
+u_ss[rpm=-400]                               [-0.1951]
+
+## 40 s full rudder (+7 deg), rpm=400, from rest, vbs=50, lcg=50
+rudder40.nu_final                            [ 0.222, -0.01551,  1.688e-07,  5.202e-05, -4.276e-07,  0.04356]
+rudder40.euler_deg_final[phi,theta,psi]      [-0.0007514,  8.038e-05,  98.91]
+rudder40.yaw_rate                            [ 0.04356]
+rudder40.turn_radius_m(U/r)                  [ 5.11]
+
+## Static pitch (vbs=50), deg; negative = nose down
+static_pitch_deg[lcg=0]                      [ 27.77]
+static_pitch_deg[lcg=50]                     [-6.097e-06]
+static_pitch_deg[lcg=100]                    [-27.77]
