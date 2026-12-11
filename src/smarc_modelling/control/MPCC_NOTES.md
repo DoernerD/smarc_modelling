@@ -183,6 +183,23 @@ on 0 to 60 rpm, inside that plant's 200 rpm dead band, and nothing moved.
   - **Metrics.** `end_errors` gives distance, along, across, angle and
     speed. The sim summary carries `end_angle_deg` and `cross_track_rms_m`.
 
+## Test paths and the turn radius (handoff 07, 2c)
+
+- Nose-first, the vehicle turns at a radius of about 2.4 m (h06 sweep).
+- The old `turn90_dive.csv` (length 6.66 m) had a smallest horizontal
+  spline radius of 0.80 m [V], a third of that, so the vehicle could not
+  follow it nose-first.
+- The new `turn90_dive.csv`:
+  - start y = −1.8 (the sim's `PATH_START`), then a 2.6 m straight;
+  - a 2.9 m-radius arc, then a 0.4 m tail;
+  - smallest spline radius 2.48 m, length 7.84 m;
+  - depth 0 → 1.5 m (smoothstep between 0.5 and 5.0 m of arc).
+- The 2.9 m radius fills the tank's half-width:
+  - the end at y = 1.5 leaves the nose 0.3 m clear of the y = 2.5 wall;
+  - a longer tail after the turn does not fit.
+- The 360° loop is retired from acceptance. A full loop at R ≥ 2.4 m
+  needs a 4.8 m diameter, the whole 5 m tank width.
+
 ## Reverted experiments (no trace left in the code)
 
 - **Gated anti-reverse residual** `straight_gate * max(0, -u)`, weight 100:

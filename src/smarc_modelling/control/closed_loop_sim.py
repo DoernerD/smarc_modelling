@@ -63,6 +63,9 @@ DEFAULT_PLATFORM = os.path.expanduser(
 TANK_WALLS = {"x": [0.0, 9.0], "y": [-2.5, 2.5], "z": [0.0, 3.0]}
 # Unity spawn in the KTH tank (both 2026-12-10 runs started at x = 1.24, y = 0).
 DEFAULT_START = [1.24, 0.0, 0.36, 0.0]  # x, y, z, yaw_deg
+# Per-path start where the path does not begin at y = 0 (turn90_dive starts at
+# y = -1.8 so that its 2.9 m-radius turn fits in the tank, handoff 07).
+PATH_START = {"turn90_dive": [1.24, -1.8, 0.36, 0.0]}
 # Area-turn default start: mid-tank at 1.5 m, heading along the tank.
 AREA_START = [4.5, 0.0, 1.5, 0.0]
 # Unity start (run_unity_mpcc.sh): after the reset the vehicle is at trim
@@ -318,7 +321,7 @@ def run(spec):
     ctrl.set_path(path)
 
     plant = make_plant(spec)
-    sx, sy, sz, syaw = spec.get("start") or DEFAULT_START
+    sx, sy, sz, syaw = spec.get("start") or PATH_START.get(path_name, DEFAULT_START)
     plant.reset(sx, sy, sz, syaw)
     start_info = pre_trigger(plant, cfg, spec)
 
