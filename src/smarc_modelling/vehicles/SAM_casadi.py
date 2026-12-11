@@ -297,6 +297,7 @@ class SAM_casadi:
         self.k_switch = num.k_switch
         self.n_ref = num.n_ref
         self.sharp = num.sharp
+        self.thrust_n0_rps = float(getattr(num, "thrust_n0_rpm", 0.0)) / 60.0
 
     def init_vehicle(self):
         """
@@ -699,6 +700,9 @@ class SAM_casadi:
             n = n_rps[i]
             # cubic-in-n (n*|n| ≈ n*abs_smooth(n) keeps sign, is C^1)
             nabs = self.abs_smooth(n_rps[i])
+            # Thrust law: n*|n|, or n*sqrt(n^2 + n0^2) when thrust_n0_rpm > 0
+            # (nonzero gradient at n = 0; the advance-ratio term keeps |n|).
+            nT = ca.sqrt(n**2 + self.thrust_n0_rps**2) if self.thrust_n0_rps > 0 else nabs
             s = self.smooth_switch(n_rps[i])  # smooth selector forward↔reverse
             gn = self.gate_n(n, n_ref, sharp)  # fade-in Va by |n|
 
@@ -706,11 +710,11 @@ class SAM_casadi:
             if use_Va:
                 Jb = Va_abs / D * nabs
                 KT_fwd = (
-                    self.KT_0 * n * nabs
+                    self.KT_0 * n * nT
                     + gn * (self.KT_max - self.KT_0) / self.Ja_max * Jb
                 )
                 KQ_fwd = (
-                    self.KQ_0 * n * nabs
+                    self.KQ_0 * n * nT
                     + gn * (self.KQ_max - self.KQ_0) / self.Ja_max * Jb
                 )
             else:

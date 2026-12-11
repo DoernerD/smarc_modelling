@@ -51,6 +51,8 @@ class AreaTurnController(ControllerBase):
         self.v_theta = math.radians(cfg["init"]["v_theta_deg"])
         self.theta_hat = np.zeros(self.N_horizon + 1)
         self._debounce = 0
+        self._theta_hist = []        # (tick, theta) for the stall watchdog
+        self.stall_switches = 0
         self.tv_map = lambda stern, rudder: (stern, rudder)
         self.ref = np.zeros((self.N_horizon, self.nx + self.nu))   # wrapper compatibility
 
@@ -186,7 +188,11 @@ class AreaTurnController(ControllerBase):
         set_x0()
         self.rpm_kick(needed=abs(self.turned - self.total) > math.radians(self.cfg["completion"]["heading_tol_deg"]))
         ts = self.now()
+        X_prev = [self.ocp_solver.get(k, "x") for k in range(self.N_horizon + 1)]
+        U_prev = [self.ocp_solver.get(k, "u") for k in range(self.N_horizon)]
         status, ok = self.solve_with_failure_handling(x_current, set_x0)
+        if ok and status == 0 and self._stalled():
+            self._try_shifted(X_prev, U_prev, x_current)
         te = self.now()
         command, sol = self.command_from_solution(x_current)
         emergency = (not ok) or command is None
@@ -215,6 +221,75 @@ class AreaTurnController(ControllerBase):
         return StepResult(command=published, status=status, emergency=emergency, mpc_solution=sol,
                           x_current=x_current, completed=completed, traj_idx=int(completed),
                           solve_time=te - ts, info=info, trace_row=row, ctrl_state=self.ctrl_state)
+
+    # ---- stall watchdog --------------------------------------------------------------
+
+    def _stalled(self):
+        """True every check_every_s while the turn has advanced less than
+        min_progress_deg over the last window_s (and is not done)."""
+        sc = self.cfg.get("stall") or {}
+        if not sc.get("enabled", False):
+            return False
+        per_s = 1.0 / self._dt                         # ticks per second (control period)
+        self._theta_hist.append((self.tick, self.theta))
+        win = int(float(sc["window_s"]) * per_s)
+        while self._theta_hist and self._theta_hist[0][0] < self.tick - win:
+            self._theta_hist.pop(0)
+        if self._theta_hist[0][0] > self.tick - win + 1:
+            return False                                  # window not full yet
+        if abs(self.turned - self.total) < math.radians(self.cfg["completion"]["heading_tol_deg"]):
+            return False
+        if self.tick % max(1, int(float(sc["check_every_s"]) * per_s)):
+            return False
+        return abs(self.theta - self._theta_hist[0][1]) < math.radians(float(sc["min_progress_deg"]))
+
+    def _try_shifted(self, X_prev, U_prev, x_current):
+        """Offer the solver the previous plan advanced by a number of stages
+        (the next entry of shift_stages, cycling, so a check costs `solves`
+        extra solves) as another warm start, and keep it if it converges to a
+        lower cost than the normal solve. The
+        stall this addresses: a local optimum in which the plan's next
+        manoeuvre (typically a reversal) always starts a few stages ahead, so
+        the first control never changes; starting it now is cheaper (cost
+        ~1010 vs ~1074 at the handoff-06 R1.5 stall) but in another basin
+        that the warm-started RTI iteration does not reach."""
+        sc = self.cfg["stall"]
+        S, N = self.ocp_solver, self.N_horizon
+        cost_a = S.get_cost()
+        Xa = [S.get(k, "x") for k in range(N + 1)]
+        Ua = [S.get(k, "u") for k in range(N)]
+        shifts = sc["shift_stages"]
+        shifts = [int(s) for s in (shifts if isinstance(shifts, (list, tuple)) else [shifts])]
+        best = (cost_a, None, None)
+        self._shift_i = getattr(self, "_shift_i", -1) + 1
+        for sh in [shifts[self._shift_i % len(shifts)]]:
+            for k in range(N + 1):
+                S.set(k, "x", X_prev[min(k + sh, N)])
+            for k in range(N):
+                S.set(k, "u", U_prev[min(k + sh, N - 1)])
+            S.set(0, "x", x_current)
+            status = -1
+            for _ in range(int(sc["solves"])):
+                status = S.solve()
+            if status == 0 and S.get_cost() < best[0]:
+                best = (S.get_cost(), [S.get(k, "x") for k in range(N + 1)], [S.get(k, "u") for k in range(N)])
+        cost_b = best[0]
+        if best[1] is not None:
+            Xa, Ua = best[1], best[2]
+            for k in range(N + 1):
+                S.set(k, "x", Xa[k])
+            for k in range(N):
+                S.set(k, "u", Ua[k])
+            self.stall_switches += 1
+            self._loginfo(f"Stall watchdog: turn advanced < {sc['min_progress_deg']} deg in "
+                          f"{sc['window_s']} s; shifted plan cost {cost_b:.1f} < {cost_a:.1f}, switching")
+            self._theta_hist.clear()
+            return True
+        for k in range(N + 1):
+            S.set(k, "x", Xa[k])
+        for k in range(N):
+            S.set(k, "u", Ua[k])
+        return False
 
     def trace_row(self, t_rel, now, x, sol, status, solve_time, vbs_fb, lcg_fb):
         """The path-mode columns, filled where they mean something in this mode
@@ -246,3 +321,66 @@ class AreaTurnController(ControllerBase):
 
     def spline_points(self):
         return None
+
+    # ---- diagnostics ---------------------------------------------------------------
+
+    def diagnose(self):
+        """Break the current solution down: cost of each residual summed over
+        the horizon (0.5 * w * r^2, the acados NONLINEAR_LS convention), the
+        slack of each soft constraint (summed over stages, with its cost
+        z*s + 0.5*Z*s^2) and the constraint values at stages 1 and N. For
+        explaining what the solver trades off (e.g. at a stall)."""
+        fy, fye, fh = self.nmpc.diagnostic_functions()
+        names, names_e = self.nmpc.residual_names()
+        N = self.N_horizon
+        p = self._params()
+        w = np.r_[self.nmpc.stage_weights(self.cfg),
+                  [float(self.cfg["rate_weights"][k]) for k in
+                   ("vbs", "lcg", "stern", "rudder", "rpm1", "rpm2", "delta_v_theta")]]
+        w_e = np.array(self.nmpc.terminal_weights(self.cfg))
+        cost = dict.fromkeys(names + ["terminal_heave"], 0.0)
+        xs = [np.asarray(self.ocp_solver.get(k, "x")) for k in range(N + 1)]
+        us = [np.asarray(self.ocp_solver.get(k, "u")) for k in range(N)]
+        for k in range(N):
+            yref = np.asarray(self.ocp_solver.cost_get(k, "yref")) if hasattr(self.ocp_solver, "cost_get") else None
+            y = np.asarray(fy(xs[k], us[k], p)).ravel()
+            if yref is None:
+                yref = np.zeros_like(y)
+                yref[1] = self._targets()[k]
+            r = y - yref
+            for i, n in enumerate(names):
+                cost[n] += 0.5 * w[i] * r[i] ** 2
+        ye = np.asarray(fye(xs[N], p)).ravel()
+        ye[1] -= self._targets()[-1]
+        for i, n in enumerate(names_e):
+            cost[n] += 0.5 * w_e[i] * ye[i] ** 2
+        # Slacks: order = soft state bounds (pos x, y, z, surge), then h.
+        order = ["box_x", "box_y", "box_z", "surge"] + list(self.nmpc.H_NAMES)
+        Z, z = self.nmpc.slack_penalties(self.cfg)
+        slack = {n: {"sum_l": 0.0, "sum_u": 0.0, "cost": 0.0, "stages": 0} for n in order}
+        for k in range(1, N + 1):
+            sl = np.asarray(self.ocp_solver.get(k, "sl")).ravel()
+            su = np.asarray(self.ocp_solver.get(k, "su")).ravel()
+            for i, n in enumerate(order):
+                s = slack[n]
+                s["sum_l"] += float(sl[i])
+                s["sum_u"] += float(su[i])
+                s["cost"] += float(z[i] * (sl[i] + su[i]) + 0.5 * Z[i] * (sl[i] ** 2 + su[i] ** 2))
+                s["stages"] += int(max(sl[i], su[i]) > 1e-6)
+        lh, uh = self.nmpc.h_bounds(self.cfg)
+        h1 = np.asarray(fh(xs[1], p)).ravel()
+        hN = np.asarray(fh(xs[N], p)).ravel()
+        cons = {n: {"lh": float(lh[i]), "uh": float(uh[i]), "h1": float(h1[i]), "hN": float(hN[i]),
+                    "active_stages": int(sum(1 for k in range(1, N + 1)
+                                             if min(np.asarray(fh(xs[k], p)).ravel()[i] - lh[i],
+                                                    uh[i] - np.asarray(fh(xs[k], p)).ravel()[i]) < 1e-3 * max(1.0, abs(uh[i]))))}
+                for i, n in enumerate(self.nmpc.H_NAMES)}
+        pred = {"theta_deg": [math.degrees(x[self.nmpc.IDX_THETA]) for x in xs[::10]],
+                "yaw_deg": [math.degrees(yaw_of(x[3:7])) for x in xs[::10]],
+                "u": [float(x[7]) for x in xs[::10]], "r": [float(x[12]) for x in xs[::10]],
+                "rpm1": [float(x[17]) for x in xs[::10]], "rudder": [float(x[16]) for x in xs[::10]]}
+        return {"turned_deg": math.degrees(self.turned), "cost": cost,
+                "cost_total_residual": float(sum(cost.values())),
+                "cost_total_slack": float(sum(s["cost"] for s in slack.values())),
+                "slack": {n: s for n, s in slack.items() if s["stages"]},
+                "constraints": cons, "prediction_every_10": pred}

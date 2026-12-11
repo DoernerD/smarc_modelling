@@ -515,20 +515,51 @@ class AreaTurnNMPC(NMPC):
     reference psi_ref = psi0 + dir * theta. No path terms.
 
     Parameters p = [centre_x, centre_y, psi0, dir, z_ref, hull_nose, hull_tail]
-    Stage residual: [e_heading, v_theta, z - z_ref, sin(pitch), centre_x err,
-                     centre_y err, u, v, yaw_rate, rudder, stern, u(7)] = 18
+    Stage residual: [e_heading, v_theta, z - z_ref, sin(pitch), cross-hull
+                     offset e_c, along-hull offset e_a, u, v, yaw_rate, rudder,
+                     stern, u(7)] = 18
     Terminal:       [first 11, w] = 12
     Constraints (soft): rpm deadzone (2), pitch, body points vs walls (6),
-                     nose and tail inside the circle (2), speed (1).
+                     nose and tail inside the circle (2), speed (1), cross-hull
+                     offset |e_c| <= area.cross_offset_max (1).
+
+    Cross-offset bound (handoff 06): the fix of the handoff-05 stall. Driving
+    straight leaves e_c unchanged and de_c = -e_a dpsi, so at the bound the
+    vehicle can always drive until the centre is ahead of or behind it on the
+    side that makes the required turn reduce |e_c| (first order). At the
+    bound with the nose (tail) on the circle, reversing (going forward) with
+    the required turn moves that end inward and reduces |e_c|; nose and tail
+    cannot both be on the circle (that needs a chord of 2 sqrt(r_in^2 - e_c^2),
+    longer than the hull). So the feasible set has no trap, and the poses
+    that trapped the vehicle (hull tangential far from the centre) are
+    excluded. A cost on e_c alone (below) is reducible only at second order
+    and did not prevent them within the horizon.
+
+    Centre cost. The position term is the offset of the area
+    centre from the hull's axis line (cross-hull offset e_c), with an
+    optional weak along-hull term e_a; not the distance from the centre.
+    Reason: SAM's tightest turn (radius rho ~ 2.4 m) is wider than the area.
+    Along any motion, d(|P - O|^2 / 2)/ds = e_a and its second derivative is
+    1 + kappa * e_c (|kappa| <= 1/rho), so at a pose with the hull tangential
+    to the circle through its origin (e_a = 0) the distance cannot decrease
+    unless rho < d: every such pose is a local minimum of a distance cost
+    (and of a bound on the distance, and of the nose/tail circle bounds).
+    The handoff-05 stall was this: hull tangential, nose and tail on the
+    circle, nothing moves. A cost on e_c alone has no minimum there to second
+    order (inferred, not shown), but in the handoff-06 runs it did not
+    prevent the stall; the bound above does. The default weights (centre =
+    centre_along) make this the old isotropic cost; the split is kept as an
+    option.
     """
     MODEL_NAME = "SAM_area_turn"
     H_NAMES = ["dz1", "dz2", "pitch", "nose_x", "nose_y", "nose_z", "tail_x", "tail_y", "tail_z",
-               "circle_nose", "circle_tail", "speed"]
+               "circle_nose", "circle_tail", "speed", "cross_offset"]
     IDX_DZ1, IDX_DZ2, IDX_PITCH = 0, 1, 2
     IDX_BODY = 3
     IDX_CIRCLE = 9
     IDX_SPEED = 11
-    STAGE_KEYS = ["heading", "progress_speed", "depth", "pitch", "centre", "centre",
+    IDX_CROSS = 12
+    STAGE_KEYS = ["heading", "progress_speed", "depth", "pitch", "centre", "centre_along",
                   "surge", "sway", "yaw_rate", "rudder_angle", "stern_angle"]
 
     @staticmethod
@@ -563,8 +594,11 @@ class AreaTurnNMPC(NMPC):
         # Signed yaw error to psi_ref from the horizontal projection of the
         # forward axis (same form and same |pitch| < 90 deg validity as path mode).
         e_heading = ca.atan2(fwd_x * ty - fwd_y * tx, fwd_x * tx + fwd_y * ty)
+        # Offset of the vehicle origin from the centre, split along and across
+        # the horizontal hull axis (see the class docstring for why).
+        e_along, e_cross = self.hull_offsets(x, p)
         common = [e_heading, x[self.IDX_VTHETA], x[2] - p[self.IDX_P_ZREF], -fwd_z,
-                  x[0] - p[self.IDX_P_CENTRE], x[1] - p[self.IDX_P_CENTRE + 1],
+                  e_cross, e_along,
                   x[7], x[8], x[12], x[16], x[15]]
         if terminal:
             return ca.vertcat(*common, x[9])
@@ -581,7 +615,15 @@ class AreaTurnNMPC(NMPC):
         circ_t = (tail[0] - c[0]) ** 2 + (tail[1] - c[1]) ** 2
         speed = x[7] ** 2 + x[8] ** 2 + x[9] ** 2
         return ([t1**2 * (1.0 - t1**2), t2**2 * (1.0 - t2**2), -self.forward_axis(x)[2]]
-                + nose + tail + [circ_n, circ_t, speed])
+                + nose + tail + [circ_n, circ_t, speed, self.hull_offsets(x, p)[1]])
+
+    def hull_offsets(self, x, p):
+        """(e_along, e_cross): offset of the vehicle origin from the area centre
+        along and across the horizontal hull axis (m)."""
+        fwd_x, fwd_y, _ = self.forward_axis(x)
+        hn = ca.sqrt(fwd_x**2 + fwd_y**2 + 1e-9)
+        dx, dy = x[0] - p[self.IDX_P_CENTRE], x[1] - p[self.IDX_P_CENTRE + 1]
+        return (dx * fwd_x + dy * fwd_y) / hn, (dx * fwd_y - dy * fwd_x) / hn
 
     def pitch_bound(self, cfg):
         """The tighter of the platform limit and the mode's "near level" limit."""
@@ -605,9 +647,32 @@ class AreaTurnNMPC(NMPC):
         if r_in <= 0:
             raise ValueError("area.radius must exceed area.clearance")
         vmax = float(ar["speed_max"])
-        return (np.r_[lh, blo, [-_INACTIVE, -_INACTIVE, -_INACTIVE]],
-                np.r_[uh, bhi, [r_in**2, r_in**2, vmax**2]])
+        cm = ar.get("cross_offset_max")
+        cm = _INACTIVE if cm is None else float(cm)
+        return (np.r_[lh, blo, [-_INACTIVE, -_INACTIVE, -_INACTIVE, -cm]],
+                np.r_[uh, bhi, [r_in**2, r_in**2, vmax**2, cm]])
 
     def slack_order(self):
         return (["pos_x", "pos_y", "pos_z", "surge", "rpm_deadzone", "rpm_deadzone", "pitch"]
-                + ["body"] * 6 + ["area", "area", "speed"])
+                + ["body"] * 6 + ["area", "area", "speed", "cross"])
+
+    # ---------------- diagnostics ----------------
+
+    def diagnostic_functions(self):
+        """casadi Functions (x, u, p) -> stage residual, (x, p) -> terminal
+        residual, (x, p) -> h, for breaking a solution down by cost term and
+        constraint (AreaTurnController.diagnose)."""
+        if getattr(self, "_diag_fns", None) is None:
+            x, u, p = self.model.x, self.model.u, self.model.p
+            self._diag_fns = (
+                ca.Function("y", [x, u, p], [self.compute_stage_cost(x, u, p, terminal=False)]),
+                ca.Function("y_e", [x, p], [self.compute_stage_cost(x, u, p, terminal=True)]),
+                ca.Function("h", [x, p], [ca.vertcat(*self._h_exprs())]),
+            )
+        return self._diag_fns
+
+    def residual_names(self):
+        rate = ["rate_vbs", "rate_lcg", "rate_stern", "rate_rudder", "rate_rpm1", "rate_rpm2", "rate_v_theta"]
+        stage = ["heading", "progress_speed", "depth", "pitch", "centre_cross", "centre_along", "surge", "sway",
+                 "yaw_rate", "rudder_angle", "stern_angle"]
+        return stage + rate, stage + ["terminal_heave"]

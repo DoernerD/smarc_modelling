@@ -229,7 +229,9 @@ def run(spec):
     plant_dt, out, platform, interp, plot, model_set (controller's parameter
     set), plant_set (plant's parameter set), plant (physical | unity),
     unity_options, fail_windows (list of (t0, t1): every solve fails in
-    them; tests the failure handling). Returns the summary dict."""
+    them; tests the failure handling), diag_times (area mode: sim times at
+    which AreaTurnController.diagnose() is written to diagnose.json).
+    Returns the summary dict."""
     from smarc_modelling.control.mpcc_config import load_config
     from smarc_modelling.control.mpcc_controller import TRACE_HEADER, MPCCController
 
@@ -341,6 +343,8 @@ def run_area(spec, cfg):
         plant.act.update(vbs=50.0, lcg=50.0)
     start_info = pre_trigger(plant, cfg, spec)
     rows, statuses, solve_times, completed, t = [], [], [], False, 0.0
+    diag_times = sorted(float(v) for v in (spec.get("diag_times") or []))
+    diags = []
     trace_f = open(os.path.join(out, "trace.csv"), "w", newline="")
     tw = csv.writer(trace_f)
     tw.writerow(TRACE_HEADER)
@@ -353,6 +357,11 @@ def run_area(spec, cfg):
         solve_times.append(res.solve_time)
         if res.trace_row is not None:
             tw.writerow(res.trace_row)
+        if diag_times and t >= diag_times[0] - 1e-9:
+            diag_times.pop(0)
+            d = ctrl.diagnose()
+            d["t"] = t
+            diags.append(d)
         roll, pitch, yaw = euler_deg(x13[3:7])
         rows.append([t] + list(x13) + [roll, pitch, yaw] + [plant.act[k] for k in ACT_KEYS]
                     + [float(cmd[k]) for k in ACT_KEYS] + [math.degrees(ctrl.turned), res.status, int(res.emergency)])
@@ -380,6 +389,9 @@ def run_area(spec, cfg):
                    wall_time_s=round(t_run, 1), setup_time_s=round(t_setup, 1), out=out, **start_info)
     with open(os.path.join(out, "warnings.txt"), "w") as f:
         f.writelines(f"{m}\n" for _, m in logs)
+    if diags:
+        with open(os.path.join(out, "diagnose.json"), "w") as f:
+            json.dump(diags, f, indent=1)
     with open(os.path.join(out, "summary.json"), "w") as f:
         json.dump(summary, f, indent=1)
     if spec.get("plot", True):
@@ -437,6 +449,7 @@ def summarize_area(P, cols, ctrl, completed, statuses, solve_times, rate, walls)
         solve_time_max_ms=round(1000 * float(stime.max()), 1),
         frac_solve_over_period=round(float(np.mean(stime > rate)), 4),
         ocp=dict(horizon=int(ctrl.cfg["ocp"]["horizon"]), step=float(ctrl.cfg["ocp"]["step"])),
+        stall_switches=int(getattr(ctrl, "stall_switches", 0)),
         ticks=len(P),
     )
 
@@ -625,7 +638,9 @@ def prebuild(specs):
         cfg = load_config(sp.get("config"), sp.get("overrides") or [], kind=sp.get("mode"))
         plat = load_platform(sp.get("platform", DEFAULT_PLATFORM))
         cls = AreaTurnNMPC if cfg.get("mode") == "area_turn" else NMPC
-        n = cls(SAM_casadi(dt=cfg["ocp"]["step"], params=load_params(sp.get("model_set"))), cfg["ocp"]["step"],
+        mp = load_params(sp.get("model_set"))
+        mp.numerics.thrust_n0_rpm = float(cfg["ocp"].get("thrust_n0_rpm", 0.0) or 0.0)   # as ControllerBase
+        n = cls(SAM_casadi(dt=cfg["ocp"]["step"], params=mp), cfg["ocp"]["step"],
                  cfg["ocp"]["horizon"], False, config=cfg, walls=plat["walls"], limits=plat,
                  control_period=float(sp.get("rate", 0.1)))
         d = n.export_dir()

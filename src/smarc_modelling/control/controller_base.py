@@ -69,6 +69,9 @@ class ControllerBase:
         self.walls = walls
         self.model_params = model_params or "default"
         self.params = load_params(model_params)
+        # Controller-model regularisation of the thrust law near n = 0 (the
+        # plant is not affected); see ocp.thrust_n0_rpm in the config.
+        self.params.numerics.thrust_n0_rpm = float(cfg["ocp"].get("thrust_n0_rpm", 0.0) or 0.0)
         sam = SAM_casadi(dt=self._dt, params=self.params)
         self.N_horizon = int(cfg["ocp"]["horizon"])
         self.mpc_rate = float(cfg["ocp"]["step"])

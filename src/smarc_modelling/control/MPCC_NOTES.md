@@ -59,6 +59,53 @@ evidence about the fixed model.
   20 was the last compromise; the next knob suggested was the rudder rate
   weight, not this one.
 
+## Area turn: stalls (handoff 06)
+
+SAM's tightest turn (radius about 2.4 m) is wider than the area, so the turn
+is a sequence of forward and reverse legs. Two kinds of stall were found.
+
+1. Geometric trap (the handoff-05 stall, R 1.5 to 2.0). The hull lies
+   tangential, nose and tail both on the inner circle (origin at
+   sqrt(r_in^2 - L^2) from the centre). Every move SAM can make pushes one
+   end outward to first order; only a turn about the area centre would not,
+   and that is tighter than SAM can turn. The solver holds still and lets the
+   heading reference run away. At the stall `diagnose()` showed circle_nose
+   and circle_tail active on 41 to 50 of 60 stages with zero slack; cost
+   progress_speed ~2600, centre ~1600, heading ~500; the plan stays put.
+   More generally, a path that starts tangent to any circle smaller than the
+   turning radius moves outward at second order. So any distance cost or
+   distance bound has local minima at tangential poses. Results:
+   - A pivot bound (origin within a disc) only moved the trap onto its own
+     circle (R2.0 stalled at 227 to 303 deg).
+   - A stronger isotropic centre weight traded it for interior stalls (1000
+     and 5000 stalled everywhere).
+   - A cost on the cross-hull offset was reducible only at second order.
+   Fix: a soft bound |e_c| <= area.cross_offset_max on the cross-hull offset
+   (the centre's distance from the hull axis line). Driving straight leaves
+   it unchanged, and at the bound a leg with the required turn reduces it to
+   first order. Nose and tail cannot both be on the circle when |e_c| is
+   small, so the trap poses are excluded.
+
+2. Deferred manoeuvre (R 1.5, after the fix above). The plan always starts
+   its next reversal a few stages ahead, so the first control hardly changes
+   and the closed loop never starts the reversal. The plan advanced by 10
+   stages re-solves to a lower cost (1010 vs 1074 at the R1.5 stall at
+   t = 250 s). The plan is therefore a local optimum, and warm-started RTI
+   stays in its basin. A terminal weight of 0 or 10 and a 90-stage horizon
+   did not help. Fix: the stall watchdog (AreaTurnController._try_shifted).
+   While progress is under 3 deg per 6.6 s, it re-solves from the previous
+   plan advanced by 5/10/20 stages (one per check) and keeps that if the
+   cost is lower.
+
+Also: the thrust ~ n|n| has zero gradient at n = 0. The controller model now
+uses n*sqrt(n^2 + n0^2) with n0 = 100 rpm (ocp.thrust_n0_rpm; the plants are
+unchanged). This mattered on the Unity-like plant at R2.0 (0/2 -> 2/2
+complete).
+
+Remaining: on the Unity-like plant at R 1.5 the solver settles on 0 to 60
+rpm, inside that plant's 200 rpm dead band, and nothing moves (the model has
+no dead band; RPM dead-band treatment was out of scope in handoff 06).
+
 ## Reverted experiments (no trace left in the code)
 
 - **Gated anti-reverse residual** `straight_gate * max(0, -u)`, weight 100:
