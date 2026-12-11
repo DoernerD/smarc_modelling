@@ -176,6 +176,17 @@ def load_platform(platform_file):
     return {"walls": TANK_WALLS, "limits": {"hull_nose": 0.66, "hull_tail": 0.77, "pitch_max_deg": 45.0}}
 
 
+def platform_for(spec):
+    """The run's platform dict, with spec deadband_rpm ([rpm1, rpm2]) as the
+    propeller deadbands the controller knows (the Unity-like plant gets the
+    same unless unity_options sets its own)."""
+    platform = load_platform(spec.get("platform", DEFAULT_PLATFORM))
+    db = spec.get("deadband_rpm")
+    if db is not None:
+        platform["thruster_deadband_rpm"] = {"rpm1": float(db[0]), "rpm2": float(db[1])}
+    return platform
+
+
 def load_walls(platform_file):
     return load_platform(platform_file)["walls"]
 
@@ -186,7 +197,10 @@ def make_plant(spec):
     dt = float(spec.get("plant_dt", 0.01))
     if kind == "unity":
         from smarc_modelling.control.unity_plant import UnityPlant
-        return UnityPlant(dt=dt, options=spec.get("unity_options") or {})
+        opts = dict(spec.get("unity_options") or {})
+        if spec.get("deadband_rpm") is not None:
+            opts.setdefault("deadband_rpm", list(spec["deadband_rpm"]))
+        return UnityPlant(dt=dt, options=opts)
     if kind != "physical":
         raise ValueError(f"plant {kind!r}: physical | unity")
     return Plant(make_plant_params(float(spec.get("thrust_scale", 1.0)), spec.get("plant_params") or [],
@@ -246,7 +260,7 @@ def run(spec):
     cfg = load_config(spec.get("config"), spec.get("overrides") or [], kind=spec.get("mode"))
     if cfg.get("mode") == "area_turn":
         return run_area(spec, cfg)
-    platform = load_platform(spec.get("platform", DEFAULT_PLATFORM))
+    platform = platform_for(spec)
     walls = platform["walls"]
     interp = tuple(spec.get("interp") or PATH_INTERP.get(path_name, ("cubic", "cubic", "cubic")))
     step = float(cfg["ocp"]["step"])
@@ -312,8 +326,11 @@ def run(spec):
                    overrides=list(spec.get("overrides") or []), plant_params=list(spec.get("plant_params") or []),
                    model_set=spec.get("model_set") or "default", plant_set=spec.get("plant_set") or "default",
                    plant=spec.get("plant", "physical"), config=spec.get("config"),
+                   deadband_rpm=platform.get("thruster_deadband_rpm"),
                    fail_windows=[list(w) for w in fail_windows], warnings=len(logs),
                    wall_time_s=round(t_run, 1), setup_time_s=round(t_setup, 1), out=out, **start_info)
+    with open(os.path.join(out, "warnings.txt"), "w") as f:
+        f.writelines(f"{m}\n" for _, m in logs)
     with open(os.path.join(out, "summary.json"), "w") as f:
         json.dump(summary, f, indent=1)
     if spec.get("plot", True):
@@ -326,7 +343,7 @@ def run_area(spec, cfg):
     from smarc_modelling.control.area_turn_controller import AreaTurnController
     from smarc_modelling.control.mpcc_controller import TRACE_HEADER
     name = spec.get("name", "area_turn")
-    platform = load_platform(spec.get("platform", DEFAULT_PLATFORM))
+    platform = platform_for(spec)
     walls = platform["walls"]
     rate = float(spec.get("rate", 0.1))
     timeout = float(spec.get("timeout", 300.0))
@@ -390,6 +407,7 @@ def run_area(spec, cfg):
     summary.update(name=name, mode="area_turn", plant=spec.get("plant", "physical"),
                    thrust_scale=float(spec.get("thrust_scale", 1.0)), damping_scale=float(spec.get("damping_scale", 1.0)),
                    unity_options=spec.get("unity_options") or {},
+                   deadband_rpm=platform.get("thruster_deadband_rpm"),
                    model_set=spec.get("model_set") or "default", plant_set=spec.get("plant_set") or "default",
                    config=spec.get("config"), overrides=list(spec.get("overrides") or []),
                    start=list(spec.get("start") or AREA_START), walls=walls,
@@ -405,6 +423,38 @@ def run_area(spec, cfg):
     if spec.get("plot", True):
         plot_area(P, cols, ctrl, summary, os.path.join(out, "plot.png"))
     return summary
+
+
+def deadband_stats(rpm, dt, deadband=200.0):
+    """How often and how long a published RPM command sat inside the deadband
+    (0 < |rpm| < deadband): fraction of ticks, number of episodes, longest and
+    mean episode (s)."""
+    inside = (np.abs(rpm) > 0.5) & (np.abs(rpm) < deadband)
+    runs, n = [], 0
+    for v in inside:
+        if v:
+            n += 1
+        elif n:
+            runs.append(n)
+            n = 0
+    if n:
+        runs.append(n)
+    return dict(frac=round(float(inside.mean()), 4) if len(inside) else 0.0, episodes=len(runs),
+                longest_s=round(max(runs) * dt, 1) if runs else 0.0,
+                mean_s=round(float(np.mean(runs)) * dt, 2) if runs else 0.0)
+
+
+def deadband_summary(P, c, dt, deadband=200.0):
+    """deadband_stats per propeller (published commands), and the number of
+    switches between zero and non-zero thrust."""
+    out = {}
+    for k in ("rpm1", "rpm2"):
+        r = P[:, c[f"cmd_{k}"]]
+        st = deadband_stats(r, dt, deadband)
+        on = np.abs(r) > 0.5
+        st["on_off_switches"] = int(np.sum(on[1:] != on[:-1]))
+        out[k] = st
+    return out
 
 
 def body_points_xy(P, c, L):
@@ -568,6 +618,7 @@ def summarize(P, cols, ctrl, completed, statuses, solve_times, step):
         frac_at_limit=lim,
         lcg_mean=round(float(P[:, c["act_lcg"]].mean()), 1),
         longest_stall_s=round(stall, 1),
+        in_deadband=deadband_summary(P, c, step),
         ticks=len(P),
     )
 
@@ -639,15 +690,14 @@ def prebuild(specs):
     from smarc_modelling.control.control import NMPC
     from smarc_modelling.control.mpcc_config import load_config
     from smarc_modelling.vehicles.SAM_casadi import SAM_casadi
-    from smarc_modelling.vehicles.sam_params import load_params
+    from smarc_modelling.control.controller_base import controller_params
     seen = set()
     from smarc_modelling.control.control import AreaTurnNMPC
     for sp in specs:
         cfg = load_config(sp.get("config"), sp.get("overrides") or [], kind=sp.get("mode"))
-        plat = load_platform(sp.get("platform", DEFAULT_PLATFORM))
+        plat = platform_for(sp)
         cls = AreaTurnNMPC if cfg.get("mode") == "area_turn" else NMPC
-        mp = load_params(sp.get("model_set"))
-        mp.numerics.thrust_n0_rpm = float(cfg["ocp"].get("thrust_n0_rpm", 0.0) or 0.0)   # as ControllerBase
+        mp = controller_params(cfg, sp.get("model_set"))
         n = cls(SAM_casadi(dt=cfg["ocp"]["step"], params=mp), cfg["ocp"]["step"],
                  cfg["ocp"]["horizon"], False, config=cfg, walls=plat["walls"], limits=plat,
                  control_period=float(sp.get("rate", 0.1)))
@@ -714,6 +764,9 @@ def main(argv=None):
                     help="s of idle command before the first tick, as in Unity (0 = old start)")
     ap.add_argument("--pre-trigger-state", default="neutral", help="neutral | emergency (pre-handoff-06 wrapper)")
     ap.add_argument("--timeout", type=float, default=370.0, help="sim seconds")
+    ap.add_argument("--post-s", type=float, default=0.0, help="after completion, hold the end-of-mission state this long")
+    ap.add_argument("--deadband", type=float, nargs=2, default=None, metavar=("RPM1", "RPM2"),
+                    help="propeller deadbands (controller and Unity-like plant); default: the platform's")
     ap.add_argument("--interp", nargs=3, default=None, metavar=("X", "Y", "Z"))
     ap.add_argument("--platform", default=DEFAULT_PLATFORM, help="platform file (for the tank walls)")
     ap.add_argument("--out", default=None)
@@ -754,7 +807,7 @@ def main(argv=None):
                 model_set=a.model_set, plant_set=a.plant_set, plant=a.plant,
                 fail_windows=parse_windows(a.fail),
                 start=a.start, pre_trigger_s=a.pre_trigger_s, pre_trigger_state=a.pre_trigger_state,
-                timeout=a.timeout, interp=a.interp, platform=a.platform, out=a.out,
+                timeout=a.timeout, interp=a.interp, platform=a.platform, out=a.out, deadband_rpm=a.deadband, post_s=a.post_s,
                 plot=not a.no_plot)
     s = run(spec)
     print(table([s]))

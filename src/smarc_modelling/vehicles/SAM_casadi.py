@@ -81,6 +81,7 @@ import numpy as np
 
 from smarc_modelling.lib.gnc import *
 from smarc_modelling.lib.gnc_casadi import *
+from smarc_modelling.vehicles.sam_actuators import N2_SCALE_RPM
 from smarc_modelling.vehicles.sam_params import SAMParams
 
 
@@ -297,7 +298,9 @@ class SAM_casadi:
         self.k_switch = num.k_switch
         self.n_ref = num.n_ref
         self.sharp = num.sharp
-        self.thrust_n0_rps = float(getattr(num, "thrust_n0_rpm", 0.0)) / 60.0
+        self.thrust_input = getattr(num, "thrust_input", "rpm")
+        if self.thrust_input not in ("rpm", "n2"):
+            raise ValueError(f"numerics.thrust_input {self.thrust_input!r}: rpm | n2")
 
     def init_vehicle(self):
         """
@@ -697,24 +700,33 @@ class SAM_casadi:
         use_Va = True
 
         for i in range(n_rpm.size1()):
-            n = n_rps[i]
-            # cubic-in-n (n*|n| ≈ n*abs_smooth(n) keeps sign, is C^1)
-            nabs = self.abs_smooth(n_rps[i])
-            # Thrust law: n*|n|, or n*sqrt(n^2 + n0^2) when thrust_n0_rpm > 0
-            # (nonzero gradient at n = 0; the advance-ratio term keeps |n|).
-            nT = ca.sqrt(n**2 + self.thrust_n0_rps**2) if self.thrust_n0_rps > 0 else nabs
-            s = self.smooth_switch(n_rps[i])  # smooth selector forward↔reverse
-            gn = self.gate_n(n, n_ref, sharp)  # fade-in Va by |n|
+            if self.thrust_input == "n2":
+                # Input s = n|n| / N2_SCALE_RPM: n*|n| (rps^2) is linear in s,
+                # so thrust is exactly the n*|n| law and smooth through 0. |n|
+                # (advance ratio, its fade-in) from a smoothed 4th root; the
+                # forward/reverse switch on s (width ~1 unit, ~20 rpm).
+                n2 = n_rpm[i] * N2_SCALE_RPM / 3600.0                  # n*|n|, rps^2
+                nabs = (n2**2 + 1e-6) ** 0.25
+                nn = n2                                               # n * |n|
+                s = 0.5 * (1 + ca.tanh(3.0 * n_rpm[i]))
+                gn = self.gate_n(nabs, n_ref, sharp)
+            else:
+                n = n_rps[i]
+                # cubic-in-n (n*|n| ≈ n*abs_smooth(n) keeps sign, is C^1)
+                nabs = self.abs_smooth(n_rps[i])
+                nn = n * nabs
+                s = self.smooth_switch(n_rps[i])  # smooth selector forward↔reverse
+                gn = self.gate_n(n, n_ref, sharp)  # fade-in Va by |n|
 
             # Advance ratio (bounded, smooth)
             if use_Va:
                 Jb = Va_abs / D * nabs
                 KT_fwd = (
-                    self.KT_0 * n * nT
+                    self.KT_0 * nn
                     + gn * (self.KT_max - self.KT_0) / self.Ja_max * Jb
                 )
                 KQ_fwd = (
-                    self.KQ_0 * n * nT
+                    self.KQ_0 * nn
                     + gn * (self.KQ_max - self.KQ_0) / self.Ja_max * Jb
                 )
             else:

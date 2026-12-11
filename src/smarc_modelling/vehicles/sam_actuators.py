@@ -22,6 +22,20 @@ import math
 
 import numpy as np
 
+# Propeller input of the controller's model (SAM_casadi thrust_input "n2"):
+# s = n*|n| / N2_SCALE_RPM, "rpm-equivalent" units (s = 500 at 500 rpm, 80 at
+# 200 rpm). The model's thrust is linear in s, so it is smooth through zero
+# with a nonzero gradient there.
+N2_SCALE_RPM = 500.0
+
+
+def rpm_to_n2(rpm):
+    return rpm * abs(rpm) / N2_SCALE_RPM
+
+
+def n2_to_rpm(s):
+    return math.copysign(math.sqrt(abs(s) * N2_SCALE_RPM), s)
+
 ACT_KEYS = ["vbs", "lcg", "stern", "rudder", "rpm1", "rpm2"]
 # Parameter prefix per actuator in sam_params.Identified.
 _PREFIX = {"vbs": "vbs", "lcg": "lcg", "stern": "tv", "rudder": "tv", "rpm1": "rpm", "rpm2": "rpm"}

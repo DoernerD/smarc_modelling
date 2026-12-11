@@ -21,7 +21,10 @@ z down, water surface at z = -0.30.
   buoyancy: "data" (default, neutral at vbs_neutral) or "mesh".
 - Thrust: 0.005 N/rpm per propeller, x0.6 in reverse, linear in rpm, along the
   deflected thruster axis at the propeller. thruster1 = front prop (x -0.7313,
-  |rpm| <= 1000), thruster2 = back prop (x -0.754, |rpm| <= 2000, |rpm| < 200 -> 0).
+  |rpm| <= 1000, no deadband), thruster2 = back prop (x -0.754, |rpm| <= 2000,
+  |rpm| < 200 -> 0; SAMActuators.prefab RPMMin). Option deadband_rpm = [front,
+  back] replaces the deadbands, e.g. [200, 200] for the vehicle-like case (the
+  real thrusters need about 150-200 rpm to start).
   Thruster pivot x = -0.677. No propeller torque. Thrust-vector convention as
   the model (the sim's platform signs are all +1).
 - Actuators, per actuator (options vbs_law, lcg_law, or the preset
@@ -78,7 +81,8 @@ def vbs_pos(vbs):
 
 class UnityPlant:
     def __init__(self, dt=0.01, options=None):
-        o = dict(buoyancy="data", vbs_neutral=49.97, actuators="mixed", vbs_law=None, lcg_law=None, blowers=False)
+        o = dict(buoyancy="data", vbs_neutral=49.97, actuators="mixed", vbs_law=None, lcg_law=None, blowers=False,
+                 deadband_rpm=None)
         o.update(options or {})
         self.opt = o
         self.dt = dt
@@ -86,6 +90,10 @@ class UnityPlant:
             self.B = B_MESH
         else:
             self.B = (M_BASE + M_BAT + vbs_mass(float(o["vbs_neutral"]))) * G
+        self.props = [dict(p) for p in PROPS]
+        if o["deadband_rpm"] is not None:
+            for p, d in zip(self.props, o["deadband_rpm"]):
+                p["deadband"] = float(d)
         self._f = self._build()
         self.x = np.zeros(13)
         self.act = dict(vbs=50.0, lcg=50.0, stern=0.0, rudder=0.0, rpm1=0.0, rpm2=0.0)
@@ -141,7 +149,7 @@ class UnityPlant:
         # Propellers.
         C_T2C = calculate_dcm_ca(order=[2, 3], angles=[a[2], a[3]])
         t_b = C_T2C @ ca.vertcat(1, 0, 0)
-        for i, pr in enumerate(PROPS):
+        for i, pr in enumerate(self.props):
             n = a[4 + i]
             n = ca.fmin(ca.fmax(n, -pr["rpm_max"]), pr["rpm_max"])
             if pr["deadband"] > 0:

@@ -97,14 +97,38 @@ is a sequence of forward and reverse legs. Two kinds of stall were found.
    plan advanced by 5/10/20 stages (one per check) and keeps that if the
    cost is lower.
 
-Also: the thrust ~ n|n| has zero gradient at n = 0. The controller model now
-uses n*sqrt(n^2 + n0^2) with n0 = 100 rpm (ocp.thrust_n0_rpm; the plants are
-unchanged). This mattered on the Unity-like plant at R2.0 (0/2 -> 2/2
-complete).
+Also (handoff 06): the thrust ~ n|n| has zero gradient at n = 0. The
+controller model used n*sqrt(n^2 + n0^2) with n0 = 100 rpm
+(ocp.thrust_n0_rpm). On the Unity-like plant at R 1.5 the solver then settled
+on 0 to 60 rpm, inside that plant's 200 rpm dead band, and nothing moved.
 
-Remaining: on the Unity-like plant at R 1.5 the solver settles on 0 to 60
-rpm, inside that plant's 200 rpm dead band, and nothing moves (the model has
-no dead band; RPM dead-band treatment was out of scope in handoff 06).
+## Propellers and the dead band (handoff 07)
+
+- Area mode: the solver's propeller input is s = n|n| / 500 (ocp.thrust_input
+  n2). Thrust is linear in s, so the model is smooth through zero thrust
+  with a physical gradient. thrust_n0_rpm is gone: it made small RPM look
+  up to 2x more effective than it is (at 50 rpm), i.e. it planned on
+  thrust the vehicle does not get. (The h06 code also needed it: without
+  it, physical plant R 1.5: 184 deg in 900 s.)
+- Path mode keeps the rpm input (the h06 path model): with n2, the turn90
+  dive gave HPIPM QP failures (MINSTEP or NaN at QP iteration 1) with all
+  depth actuators saturated, which no QP option removed (iteration limit,
+  mu0, warm start, hpipm_mode, partial condensing); the QP data were finite
+  and the bounds consistent. Path mode runs the propellers far from zero.
+- RPM published: controller_base.ThrusterMap, outside the solver. Per
+  propeller, the platform's thruster_deadband_rpm. Above the dead band the
+  request is published; below it, a first-order sigma-delta in n|n| emits
+  pulses at deadband + 10 rpm in the request's direction, each pulse and
+  gap at least 0.3 s, so the average thrust is the request and the
+  published RPM is never inside the dead band. The solver's stage-0
+  propeller state is the request, not the pulse.
+- prop_balance (1e-3 on (s1 - s2)^2) fixes the otherwise free split between
+  the two propellers (h06: opposite signs on 7-22 % of ticks).
+- Area mode propeller rate weight 1e-3 (was 1e-5): with the n2 input and
+  1e-5 the request flipped sign every tick and the turn froze (physical
+  plant, R 1.5 m: 0/6); 1e-3 completes.
+- The complementarity "rpm_deadzone" constraint is removed (it was disabled
+  in both modes).
 
 ## Reverted experiments (no trace left in the code)
 
@@ -150,8 +174,8 @@ no dead band; RPM dead-band treatment was out of scope in handoff 06).
   `sqrt(2 a (d + d_eps))`: 0.1 m/s at the goal, 0.4 m/s from about 7.5 m out.
   (The old comment described `a_brake = 0.1`, which bites only in the last
   0.3 m; the code value 0.01 bites much earlier.)
-- The RPM deadzone at 50 rpm is effectively inactive; it was 300 on the real
-  vehicle, where it made small positive RPM expensive enough that the vehicle
-  coasted to a stop short of the goal in the sim.
+- (Removed in handoff 07.) The RPM deadzone constraint at 50 rpm was
+  effectively inactive; at 300 on the real vehicle it made small positive RPM
+  expensive enough that the vehicle coasted to a stop short of the goal.
 - `bounds.position_box` is a soft box with penalties up to 1e9; once the
   vehicle is outside it, these penalties dominate every other cost.

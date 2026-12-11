@@ -227,7 +227,7 @@ class MPCCController(ControllerBase):
 
         command, mpc_solution = self.command_from_solution(x_current)
         emergency = (not ok) or command is None
-        published = dict(self.emergency) if emergency else command
+        published = dict(self.emergency) if emergency else self.publishable(command)
         simX = self.pred_mpc[0]
 
         dbg = None
@@ -237,9 +237,10 @@ class MPCCController(ControllerBase):
         if trace_time is not None:
             t_rel, now = trace_time()
             row = self.trace_row(t_rel, now, x_current, mpc_solution, status, end_time - start_time,
-                                 vbs, lcg) + self.common_trace(x_current, published, emergency, vbs, lcg)
+                                 vbs, lcg) + self.common_trace(x_current, published, emergency, vbs, lcg,
+                                                               None if emergency else command)
 
-        self.record_published(published)
+        self.record_published(published, None if emergency else command)
         self.delta_v_theta = self.simU[6]
 
         # Progress update (published solves only).
@@ -360,7 +361,7 @@ class MPCCController(ControllerBase):
         theta advancing at the initial progress speed."""
         cfg = self.cfg
         v_init = cfg["init"]["v_theta"]
-        rpm_warm = cfg["init"]["rpm_warm"]
+        rpm_warm = self.to_solver(float(cfg["init"]["rpm_warm"]))
         for stage in range(self.N_horizon + 1):
             x_init = x0.copy()
             if target_pos is not None:
@@ -682,8 +683,8 @@ class MPCCController(ControllerBase):
         if mpc_solution is not None:
             v_theta_solver = float(mpc_solution[self.nmpc.N_PHYS_STATES + 1])
             cmd_stern, cmd_rudder = self.tv_map(mpc_solution[15], mpc_solution[16])
-            cmd_rpm1 = float(mpc_solution[17])
-            cmd_rpm2 = float(mpc_solution[18])
+            cmd_rpm1 = self.from_solver(mpc_solution[17])
+            cmd_rpm2 = self.from_solver(mpc_solution[18])
         else:
             v_theta_solver = float("nan")
             cmd_stern = cmd_rudder = cmd_rpm1 = cmd_rpm2 = float("nan")
@@ -712,7 +713,7 @@ class MPCCController(ControllerBase):
             path_dist_actual = float("nan")
 
         # Track h and its slack over the predicted horizon. Slack layout per
-        # stage is [sbx(4) | sh(5)]; the track constraint's slack is index 7.
+        # stage is [sbx(N_SBX) | sh]; the track constraint's slack is N_SBX + IDX_TRACK.
         track_h_max = track_su_max = theta_pred_minus_hat_max = float("nan")
         track_h_stage = track_su_stage = -1
         try:
@@ -732,8 +733,9 @@ class MPCCController(ControllerBase):
                 dt_max = max(dt_max, dt_k)
                 try:
                     su_k = self.ocp_solver.get(k, "su")
-                    if su_k is not None and len(su_k) > 7:
-                        sk = float(su_k[7])
+                    i_tr = self.nmpc.N_SBX + self.nmpc.IDX_TRACK
+                    if su_k is not None and len(su_k) > i_tr:
+                        sk = float(su_k[i_tr])
                         if sk > su_max:
                             su_max, su_arg = sk, k
                 except Exception:
@@ -758,7 +760,7 @@ class MPCCController(ControllerBase):
             f"{x_current[10]:.4f}", f"{x_current[11]:.4f}", f"{x_current[12]:.4f}",
             f"{vbs_fb:.3f}", f"{lcg_fb:.3f}",
             f"{x_current[15]:.4f}", f"{x_current[16]:.4f}",
-            f"{x_current[17]:.1f}", f"{x_current[18]:.1f}",
+            f"{self.from_solver(x_current[17]):.1f}", f"{self.from_solver(x_current[18]):.1f}",
             f"{self.theta:.4f}", f"{self.v_theta:.4f}",
             f"{r[0]:.4f}" if r is not None else "nan",
             f"{r[1]:.4f}" if r is not None else "nan",
@@ -805,7 +807,7 @@ class MPCCController(ControllerBase):
             f"  STATE pos=({x_current[0]:.3f}, {x_current[1]:.3f}, {x_current[2]:.3f})  yaw={np.rad2deg(yaw_cur):.1f} deg",
             f"  vel   u,v,w=({x_current[7]:.3f}, {x_current[8]:.3f}, {x_current[9]:.3f})",
             f"  act   stern={x_current[15]:.3f}  rudder={x_current[16]:.3f}  "
-            f"rpm=({x_current[17]:.0f}, {x_current[18]:.0f})",
+            f"rpm=({self.from_solver(x_current[17]):.0f}, {self.from_solver(x_current[18]):.0f})",
             f"  t_hat=({t_hat0[0]:+.3f}, {t_hat0[1]:+.3f}, {t_hat0[2]:+.3f})  cos_align={cos_align:+.3f}",
             f"  MPCC  e_c={np.linalg.norm(e_c_vec):.4f}  e_l={e_l:+.4f}  "
             f"e_sync={e_sync:+.4f}  yaw_err={np.rad2deg(yaw_err):+.1f} deg",
@@ -813,7 +815,7 @@ class MPCCController(ControllerBase):
         if mpc_solution is not None:
             cmd_stern, cmd_rudder = self.tv_map(mpc_solution[15], mpc_solution[16])
             lines.append(f"  cmd   stern={cmd_stern:+.4f}  rudder={cmd_rudder:+.4f}  "
-                         f"rpm=({mpc_solution[17]:+.0f}, {mpc_solution[18]:+.0f})")
+                         f"rpm=({self.from_solver(mpc_solution[17]):+.0f}, {self.from_solver(mpc_solution[18]):+.0f})")
         return "\n".join(lines)
 
     def spline_points(self):

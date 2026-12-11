@@ -22,7 +22,7 @@ DEFAULT_PATHS = {
 # Order of the stage residuals in control.NMPC.compute_stage_cost.
 STAGE_WEIGHT_KEYS = [
     "contour_x", "contour_y", "contour_z", "lag", "progress_speed", "heading",
-    "pitch", "speed_sync", "rudder_angle", "stern_angle", "yaw_rate",
+    "pitch", "speed_sync", "rudder_angle", "stern_angle", "yaw_rate", "prop_balance",
 ]
 RATE_WEIGHT_KEYS = ["vbs", "lcg", "stern", "rudder", "rpm1", "rpm2", "delta_v_theta"]
 # Add-on switches that act by zeroing stage weights.
@@ -33,7 +33,7 @@ WEIGHT_SWITCHES = {
     "heading_term": ["heading"],
     "pitch_term": ["pitch"],
 }
-SLACK_KEYS = ["pos_x", "pos_y", "pos_z", "surge", "brake", "rpm_deadzone", "track", "pitch", "body"]
+SLACK_KEYS = ["pos_x", "pos_y", "pos_z", "surge", "brake", "track", "pitch", "body"]
 
 
 def _merge(base, over, path=""):
@@ -125,8 +125,7 @@ def position_box(cfg, walls=None):
 def build_settings(cfg):
     """The settings that are compiled into the solver."""
     a = cfg["addons"]
-    out = {"mode": cfg.get("mode", "path"), "ocp": cfg["ocp"],
-           "rpm_deadzone": {"rpm": a["rpm_deadzone"]["rpm"]}}
+    out = {"mode": cfg.get("mode", "path"), "ocp": cfg["ocp"]}
     if "brake_funnel" in a:
         out["brake_funnel"] = {k: a["brake_funnel"][k] for k in ("a_brake", "d_eps")}
     return out

@@ -135,9 +135,9 @@ class Numerics:
     k_switch: float = _p(100.0, "tanh sharpness of the forward/reverse thrust switch (per rps)")
     n_ref: float = _p(5.0, "rps at which the advance-ratio term fades in")
     sharp: float = _p(8.0, "sharpness of the advance-ratio fade-in")
-    thrust_n0_rpm: float = _p(0.0, "thrust law n*sqrt(n^2 + n0^2) instead of n*|n| (0 = n*|n|); "
-                                   "gives the thrust a nonzero gradient at n = 0 (controller model only, "
-                                   "see control config ocp.thrust_n0_rpm)")
+    thrust_input: str = _p("rpm", "propeller input of the model: 'rpm' (plant) or 'n2' = n*|n| / "
+                                  "sam_actuators.N2_SCALE_RPM, in which thrust is linear (controller model, "
+                                  "see controller_base)")
 
 
 @dataclass

@@ -21,6 +21,12 @@
 # VBS and LCG are in percent of travel.
 
 ocp:                                  # [R] whole section
+  # Propeller input of the solver model (handoff 07): rpm (thrust ~ n*sqrt(n^2 + eps),
+  # the h06 path model) | n2 (s = n|n|/500, thrust linear in s). Path mode keeps rpm:
+  # with n2 the turn90_dive path gave HPIPM QP failures (MINSTEP/NaN at QP iteration 1,
+  # ~1 s of emergency mid-dive) that no QP option removed; path mode runs the propellers
+  # far from zero thrust, where n2 brings little. The deadband map is the same in both.
+  thrust_input: rpm
   horizon: 45                         # stages; prediction time = horizon * step
   step: 0.1                           # s; also the control period and the plant-prediction integrator step
   solver:
@@ -51,6 +57,8 @@ weights:
   rudder_angle: 500.0                 # rudder deflection
   stern_angle: 200.0                  # stern deflection
   yaw_rate: 20.0                      # body yaw rate r
+  prop_balance: 1.0e-3                # (s1 - s2)^2, propeller requests in n2 units: fixes the split
+                                      # between the two propellers (handoff 07; see control.py)
   terminal_heave: 50.0                # terminal stage only: heave velocity w
 
 # Control-rate weights (stage cost on u).
@@ -75,7 +83,7 @@ bounds:
   vbs: [0.0, 100.0]
   lcg: [0.0, 100.0]
   thrust_vector_deg: 7.0              # +/- stern and rudder
-  rpm: [-500.0, 450.0]                # also the publish clip
+  rpm: [-500.0, 450.0]                # also the publish clip (the solver bounds n|n| accordingly)
   # Which position limits are active: box (the vehicle centre, position_box),
   # body_points (nose and tail against the platform walls, body_points) or both.
   limits: box
@@ -107,7 +115,6 @@ slack:
   pos_z: [1.0e3, 1.0e4]
   surge: [1.0e3, 1.0e4]               # per m/s
   brake: [1.0e3, 1.0e3]               # per m^2/s^2
-  rpm_deadzone: [200.0, 20.0]
   track: [1.0e3, 1.0e4]               # per m^2
   pitch: [1.0e3, 1.0e4]               # per unit of sin(pitch)
   body: [1.0e3, 1.0e4]                # per m, nose and tail limits
@@ -118,12 +125,6 @@ addons:
     enabled: true
     a_brake: 0.01                     # [R] m/s^2
     d_eps: 0.5                        # [R] m
-  rpm_deadzone:                       # soft complementarity: rpm = 0 or |rpm| >= rpm
-    # Off since handoff 05: the complementarity is non-convex, and a solve can
-    # sit at its edge (-50 rpm, pushing backwards) for the rest of a run
-    # (seen: straight dive started above the box, ~/dev/traces/pysim/h05/a3).
-    enabled: false
-    rpm: 50.0                         # [R]
   track_tube:                         # soft |cross-track (local tangent)| <= radius
     enabled: true
     radius: 0.5
@@ -145,6 +146,20 @@ addons:
   progress_speed_floor:               # v_theta fed back to the solver is at least `value`
     enabled: true
     value: 0.1                        # m/s
+
+# Propellers (handoff 07). The solver's propeller inputs are in n2 units,
+# s = n|n| / 500 (thrust is linear in s, so the model is smooth through zero
+# thrust for a physical reason); the RPM command is mapped from s outside the
+# solver (controller_base.ThrusterMap). Per propeller the platform file gives a
+# deadband (thruster_deadband_rpm). A request below it is realised as pulses at
+# deadband + on_margin_rpm whose average n|n| equals the request (first-order
+# sigma-delta), each pulse and each gap at least min_dwell_s long, so the
+# published RPM is never inside the deadband. The solver's stage-0 propeller
+# state is the request: what the vehicle gets on average.
+thrusters:
+  deadband_mode: sigma_delta          # sigma_delta | off (publish the request, also inside the deadband)
+  on_margin_rpm: 10.0                 # pulse level above the deadband
+  min_dwell_s: 0.3                    # shortest pulse or gap
 
 progress:
   v_target: 0.3                       # m/s, progress-speed target; also the lookahead propagation speed (capped by surge max)

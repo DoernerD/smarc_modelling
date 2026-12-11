@@ -19,7 +19,7 @@ import math
 import numpy as np
 
 from smarc_modelling.control.control import AreaTurnNMPC
-from smarc_modelling.control.controller_base import ControllerBase
+from smarc_modelling.control.controller_base import ACTIVE, ControllerBase
 from smarc_modelling.control.mpcc_config import load_config
 from smarc_modelling.control.mpcc_controller import TRACE_HEADER, StepResult
 
@@ -113,7 +113,7 @@ class AreaTurnController(ControllerBase):
         return x
 
     def _seed(self, x0):
-        rpm_warm = float(self.cfg["init"]["rpm_warm"])
+        rpm_warm = self.to_solver(float(self.cfg["init"]["rpm_warm"]))
         v0 = x0[self.nmpc.IDX_VTHETA]
         for k in range(self.N_horizon + 1):
             xk = x0.copy()
@@ -196,13 +196,13 @@ class AreaTurnController(ControllerBase):
         te = self.now()
         command, sol = self.command_from_solution(x_current)
         emergency = (not ok) or command is None
-        published = dict(self.emergency) if emergency else command
+        published = dict(self.emergency) if emergency else self.publishable(command)
         row = None
         if trace_time is not None:
             t_rel, now = trace_time()
             row = self.trace_row(t_rel, now, x_current, sol, status, te - ts, vbs, lcg) \
-                + self.common_trace(x_current, published, emergency, vbs, lcg)
-        self.record_published(published)
+                + self.common_trace(x_current, published, emergency, vbs, lcg, None if emergency else command)
+        self.record_published(published, None if emergency else command)
         if not emergency and sol is not None:
             self.v_theta = float(sol[self.nmpc.IDX_VTHETA])
 
@@ -304,11 +304,12 @@ class AreaTurnController(ControllerBase):
             "x": x[0], "y": x[1], "z": x[2], "qw": x[3], "qx": x[4], "qy": x[5], "qz": x[6],
             "yaw_deg": math.degrees(yaw), "u": x[7], "v": x[8], "w": x[9],
             "p_ang": x[10], "q_ang": x[11], "r_ang": x[12], "vbs": vbs_fb, "lcg": lcg_fb,
-            "stern": x[15], "rudder": x[16], "rpm1": x[17], "rpm2": x[18],
+            "stern": x[15], "rudder": x[16], "rpm1": self.from_solver(x[17]), "rpm2": self.from_solver(x[18]),
             "theta": self.theta, "v_theta": self.v_theta,
             "ref_x": self.centre[0], "ref_y": self.centre[1], "ref_z": self.z_ref,
             "ref_yaw_deg": math.degrees(psi_ref), "yaw_err_deg": math.degrees(err),
-            "cmd_stern": cmd[15], "cmd_rudder": cmd[16], "cmd_rpm1": cmd[17], "cmd_rpm2": cmd[18],
+            "cmd_stern": cmd[15], "cmd_rudder": cmd[16], "cmd_rpm1": self.from_solver(cmd[17]),
+            "cmd_rpm2": self.from_solver(cmd[18]),
             "solve_time_s": f"{solve_time:.5f}",
             "traj_idx": int(self._debounce > 0), "traj_len": 1,
         }
@@ -378,7 +379,7 @@ class AreaTurnController(ControllerBase):
         pred = {"theta_deg": [math.degrees(x[self.nmpc.IDX_THETA]) for x in xs[::10]],
                 "yaw_deg": [math.degrees(yaw_of(x[3:7])) for x in xs[::10]],
                 "u": [float(x[7]) for x in xs[::10]], "r": [float(x[12]) for x in xs[::10]],
-                "rpm1": [float(x[17]) for x in xs[::10]], "rudder": [float(x[16]) for x in xs[::10]]}
+                "rpm1": [self.from_solver(x[17]) for x in xs[::10]], "rudder": [float(x[16]) for x in xs[::10]]}
         return {"turned_deg": math.degrees(self.turned), "cost": cost,
                 "cost_total_residual": float(sum(cost.values())),
                 "cost_total_slack": float(sum(s["cost"] for s in slack.values())),

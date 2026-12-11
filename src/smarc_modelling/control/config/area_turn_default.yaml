@@ -23,6 +23,7 @@
 # - area.cross_offset_max 0.2: excludes the poses of the handoff-05 stall (hull
 #   tangential, nose and tail on the circle); R2.0 completes (bound1).
 # - ocp.thrust_n0_rpm 100: R2.0 on the Unity-like plant 0/2 -> 2/2 (thrust1).
+#   Replaced in handoff 07 by the n2 propeller input (see thrusters).
 # - stall watchdog: R1.5 physical plant 0-1/4 -> 4/4 (stall1, stall2).
 # - terminal_scale 0 or 10 and a 90-stage horizon: no fix (hor1).
 #
@@ -30,6 +31,10 @@
 mode: area_turn
 
 ocp:                                  # [R] whole section
+  # Propeller input of the solver model (handoff 07): n2 (s = n|n|/500, thrust linear in
+  # s: smooth through zero thrust with a physical, non-zero gradient; replaces
+  # thrust_n0_rpm) | rpm.
+  thrust_input: n2
   horizon: 60                         # stages; prediction time = horizon * step (9 s)
   step: 0.15                          # s; OCP stage length (<= 0.2: one RK4 step of 0.3 s goes
                                       # unstable, see sim_method_num_steps). The control period stays the
@@ -52,9 +57,6 @@ ocp:                                  # [R] whole section
     sim_method_num_steps: null        # RK4 sub-steps per stage; null = 1. Needed above
                                       # step 0.2 s: one RK4 step of 0.3 s goes unstable
                                       # with roll excited (QP NaN, verified).
-  thrust_n0_rpm: 100.0                # controller model's thrust ~ n*sqrt(n^2 + n0^2) instead of n*|n|
-                                      # (0 = n*|n|): nonzero thrust gradient at rpm 0, so the solver is not
-                                      # held at the zero-thrust stationary point. Plant unaffected.
   smooth_sign_eps: 1.0e-4             # regulariser of sign(cos_align) in the pitch residual
   goal_dist_eps: 1.0e-4               # unused in this mode (kept: shared solver code)
 
@@ -86,6 +88,8 @@ weights:
   yaw_rate: 0.0
   rudder_angle: 0.0
   stern_angle: 50.0
+  prop_balance: 1.0e-3                # (s1 - s2)^2, propeller requests in n2 units: fixes the split
+                                      # between the two propellers (handoff 07; see control.py)
   terminal_heave: 50.0
   terminal_scale: 1.0                 # terminal weights = stage weights * this
 
@@ -94,8 +98,9 @@ rate_weights:
   lcg: 2.0e-1                         # as mpcc_h05_depth.yaml (LCG swing on the Unity-like plant)
   stern: 5.0e-1
   rudder: 0.5
-  rpm1: 1.0e-5
-  rpm2: 1.0e-5
+  rpm1: 1.0e-3                        # per (n2 unit/s)^2. 1e-5 before handoff 07; with the n2 input the
+  rpm2: 1.0e-3                        # request flipped sign tick to tick and the turn froze (physical plant,
+                                      # R 1.5 m: 0/6 complete); 1e-3: complete (h07 p1_screen, p1_final)
   delta_v_theta: 10.0
 
 bounds:
@@ -121,7 +126,6 @@ slack:
   pos_y: [1.0e3, 1.0e4]
   pos_z: [1.0e3, 1.0e4]
   surge: [1.0e3, 1.0e4]
-  rpm_deadzone: [200.0, 20.0]
   pitch: [1.0e3, 1.0e4]
   body: [1.0e4, 1.0e5]                # per m
   area: [1.0e4, 1.0e5]                # per m^2 (squared distance from the centre)
@@ -129,8 +133,21 @@ slack:
   cross: [1.0e4, 1.0e5]               # per m (cross-hull offset)
 
 addons:
-  rpm_deadzone: {enabled: false, rpm: 50.0}   # rpm [R]
   pitch_limit: {enabled: true}                # the platform's limits.pitch_max_deg
+
+# Propellers (handoff 07). The solver's propeller inputs are in n2 units,
+# s = n|n| / 500 (thrust is linear in s, so the model is smooth through zero
+# thrust for a physical reason); the RPM command is mapped from s outside the
+# solver (controller_base.ThrusterMap). Per propeller the platform file gives a
+# deadband (thruster_deadband_rpm). A request below it is realised as pulses at
+# deadband + on_margin_rpm whose average n|n| equals the request (first-order
+# sigma-delta), each pulse and each gap at least min_dwell_s long, so the
+# published RPM is never inside the deadband. The solver's stage-0 propeller
+# state is the request: what the vehicle gets on average.
+thrusters:
+  deadband_mode: sigma_delta          # sigma_delta | off (publish the request, also inside the deadband)
+  on_margin_rpm: 10.0                 # pulse level above the deadband
+  min_dwell_s: 0.3                    # shortest pulse or gap
 
 progress:
   turn_rate_target_deg: 10.0          # deg/s, progress-speed target
