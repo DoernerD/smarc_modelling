@@ -225,6 +225,41 @@ def pre_trigger(plant, cfg, spec):
                 act_at_trigger={k: round(float(plant.act[k]), 2) for k in ("vbs", "lcg")})
 
 
+def end_state(cfg, platform):
+    """The command after the mission (platform end_of_mission: neutral |
+    emergency; default emergency, the old behaviour)."""
+    eom = platform.get("end_of_mission", "emergency")
+    if eom not in ("neutral", "emergency"):
+        raise ValueError(f"end_of_mission {eom!r}: neutral | emergency")
+    cmd = dict(cfg["neutral"] if eom == "neutral" else cfg["failure"]["emergency"])
+    if eom == "neutral":
+        cmd.update({k: float(v) for k, v in (platform.get("neutral_actuators") or {}).items()})
+    return eom, cmd
+
+
+def post_phase(plant, cmd, dt, duration, row_of):
+    """After completion: hold the end-of-mission command for `duration`
+    seconds; row_of(t_post, x13) gives the plant.csv row. Returns the rows."""
+    rows, t = [], 0.0
+    while t < duration - 1e-9:
+        plant.advance(cmd, dt)
+        t += dt
+        rows.append(row_of(t, plant.x.copy()))
+    return rows
+
+
+def post_summary(rows, c, z_end):
+    """Depth hold after completion: change of z from the completion value."""
+    if not rows:
+        return None
+    P = np.array(rows)
+    dz = P[:, c["z"]] - z_end
+    return dict(duration_s=round(float(P[-1, c["t"]] - P[0, c["t"]]) + 0.1, 1),
+                dz_max_m=round(float(np.abs(dz).max()), 3), dz_end_m=round(float(dz[-1]), 3),
+                pitch_range_deg=[round(float(P[:, c["pitch_deg"]].min()), 1),
+                                 round(float(P[:, c["pitch_deg"]].max()), 1)])
+
+
 def parse_windows(text):
     """'10:13,20:20.5' -> [(10, 13), (20, 20.5)] (sim seconds)."""
     out = []
@@ -311,6 +346,16 @@ def run(spec):
         t += step
     trace_f.close()
     t_run = time.time() - t_loop0
+    eom, end_cmd = end_state(cfg, platform)
+    n_run = len(plant_rows)
+    if completed and float(spec.get("post_s", 0.0)) > 0:
+        t_end = t
+
+        def row_of(tp, x):
+            r, pch, yw = euler_deg(x[3:7])
+            return ([t_end + tp] + list(x) + [r, pch, yw] + [plant.act[k] for k in ACT_KEYS]
+                    + [float(end_cmd[k]) for k in ACT_KEYS] + [ctrl.theta, 99, 0])
+        plant_rows += post_phase(plant, end_cmd, step, float(spec["post_s"]), row_of)
 
     P = np.array(plant_rows)
     cols = (["t", "x", "y", "z", "qw", "qx", "qy", "qz", "u", "v", "w", "p", "q", "r",
@@ -321,7 +366,9 @@ def run(spec):
         w.writerow(cols)
         w.writerows(P.tolist())
 
-    summary = summarize(P, cols, ctrl, completed, statuses, solve_times, step)
+    summary = summarize(P[:n_run], cols, ctrl, completed, statuses, solve_times, step)
+    c_ = {k: i for i, k in enumerate(cols)}
+    summary.update(end_of_mission=eom, post=post_summary(plant_rows[n_run:], c_, P[n_run - 1, c_["z"]]))
     summary.update(name=name, path=path_name, walls=walls, thrust_scale=float(spec.get("thrust_scale", 1.0)),
                    overrides=list(spec.get("overrides") or []), plant_params=list(spec.get("plant_params") or []),
                    model_set=spec.get("model_set") or "default", plant_set=spec.get("plant_set") or "default",
@@ -399,12 +446,24 @@ def run_area(spec, cfg):
     cols = (["t", "x", "y", "z", "qw", "qx", "qy", "qz", "u", "v", "w", "p", "q", "r",
              "roll_deg", "pitch_deg", "yaw_deg"] + [f"act_{k}" for k in ACT_KEYS]
             + [f"cmd_{k}" for k in ACT_KEYS] + ["turned_deg", "status", "emergency"])
+    eom, end_cmd = end_state(cfg, platform)
+    n_run = len(rows)
+    if completed and float(spec.get("post_s", 0.0)) > 0:
+        t_end = t
+
+        def row_of(tp, x):
+            r, pch, yw = euler_deg(x[3:7])
+            return ([t_end + tp] + list(x) + [r, pch, yw] + [plant.act[k] for k in ACT_KEYS]
+                    + [float(end_cmd[k]) for k in ACT_KEYS] + [math.degrees(ctrl.turned), 99, 0])
+        rows += post_phase(plant, end_cmd, rate, float(spec["post_s"]), row_of)
     P = np.array(rows)
     with open(os.path.join(out, "plant.csv"), "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(cols)
         w.writerows(P.tolist())
-    summary = summarize_area(P, cols, ctrl, completed, statuses, solve_times, rate, walls)
+    summary = summarize_area(P[:n_run], cols, ctrl, completed, statuses, solve_times, rate, walls)
+    c_ = {k: i for i, k in enumerate(cols)}
+    summary.update(end_of_mission=eom, post=post_summary(rows[n_run:], c_, P[n_run - 1, c_["z"]]))
     summary.update(name=name, mode="area_turn", plant=spec.get("plant", "physical"),
                    thrust_scale=float(spec.get("thrust_scale", 1.0)), damping_scale=float(spec.get("damping_scale", 1.0)),
                    unity_options=spec.get("unity_options") or {},
