@@ -24,7 +24,7 @@ Output per run, in --out (default ~/dev/traces/pysim/<name>_<time>/):
 
 Usage:
   python3 -m smarc_modelling.control.closed_loop_sim --path 360
-  python3 -m smarc_modelling.control.closed_loop_sim --path straight_dive -o addons.track_tube.enabled=false
+  python3 -m smarc_modelling.control.closed_loop_sim --path straight_dive -o addons.brake_funnel.enabled=false
   python3 -m smarc_modelling.control.closed_loop_sim --path 360 --thrust-scale 1.9
   python3 -m smarc_modelling.control.closed_loop_sim --path 360 --model-set sim --plant-set sim
   python3 -m smarc_modelling.control.closed_loop_sim --batch runs.yaml --jobs 6
@@ -33,7 +33,7 @@ Batch file (YAML):
   defaults: {path: 360, timeout: 370}
   runs:
     - {name: default}
-    - {name: no_tube, overrides: [addons.track_tube.enabled=false]}
+    - {name: no_brake, overrides: [addons.brake_funnel.enabled=false]}
     - {name: strong_thrust, thrust_scale: 1.9}
 """
 
@@ -203,6 +203,9 @@ def make_plant(spec):
         opts = dict(spec.get("unity_options") or {})
         if spec.get("deadband_rpm") is not None:
             opts.setdefault("deadband_rpm", list(spec["deadband_rpm"]))
+        # Model mismatch tests: thrust and damping relative to the Unity values.
+        opts.setdefault("thrust_scale", float(spec.get("thrust_scale", 1.0)))
+        opts.setdefault("damping_scale", float(spec.get("damping_scale", 1.0)))
         return UnityPlant(dt=dt, options=opts)
     if kind != "physical":
         raise ValueError(f"plant {kind!r}: physical | unity")
@@ -675,7 +678,6 @@ def summarize(P, cols, ctrl, completed, statuses, solve_times, step):
         max_cross_track_m=round(float(d.max()), 3),
         max_cross_track_joined_m=round(float(d_joined.max()), 3),
         mean_cross_track_m=round(float(d.mean()), 3),
-        frac_outside_tube=round(float(np.mean(d > ctrl.cfg["addons"]["track_tube"]["radius"])), 3),
         depth_range_m=[round(float(pos[:, 2].min()), 2), round(float(pos[:, 2].max()), 2)],
         pitch_range_deg=[round(float(pitch.min()), 1), round(float(pitch.max()), 1)],
         mean_pitch_deg=round(float(pitch.mean()), 1),
@@ -779,7 +781,7 @@ def prebuild(specs):
 
 
 SUMMARY_COLS = ["name", "completed", "time_s", "progress", "end_dist_m", "end_angle_deg", "max_cross_track_joined_m",
-                "cross_track_rms_m", "frac_outside_tube",
+                "cross_track_rms_m",
                 "depth_range_m", "pitch_range_deg", "mean_pitch_deg", "lcg_mean", "frac_reverse",
                 "solver_fail_frac", "emergency_frac", "longest_stall_s", "wall_time_s"]
 

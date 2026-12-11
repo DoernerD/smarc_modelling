@@ -50,12 +50,12 @@ TRACE_HEADER = [
     "cmd_stern", "cmd_rudder", "cmd_rpm1", "cmd_rpm2",
     "solve_time_s",
     "traj_idx", "traj_len",
-    # Track-constraint diagnostics: what the tube sees (local tangent) vs the
-    # true distance to the spline, worst stage over the horizon.
+    # Cross-track diagnostics: perpendicular to the local tangent vs the true
+    # distance to the spline; track_h_* = worst squared local cross-track over
+    # the predicted horizon and its stage.
     "e_c_local",
     "path_dist_actual",
     "track_h_max", "track_h_stage",
-    "track_su_max", "track_su_stage",
     "theta_pred_minus_hat_max",
     "t_local_x", "t_local_y", "t_local_z",
 ] + COMMON_TRACE_COLS
@@ -124,7 +124,7 @@ class MPCCController(ControllerBase):
         self.theta_total = 0.0
         self.arc_lengths = None
         self.path_t_hat = np.zeros((self.N_horizon, 3))     # cost tangent per stage
-        self.path_t_local = np.zeros((self.N_horizon, 3))   # tube tangent per stage
+        self.path_t_local = np.zeros((self.N_horizon, 3))   # local tangent per stage (diagnostics)
         self.path_theta_hat = np.zeros(self.N_horizon)      # linearisation point per stage
         self._terminal_t_local = np.zeros(3)
         self._v_target = cfg["progress"]["v_target"]
@@ -218,8 +218,6 @@ class MPCCController(ControllerBase):
             self.ocp_solver.set(0, "ubx", x_current)
         set_x0()
 
-        near_end = self.theta_total > 0 and self.theta >= self.theta_total - 1.0   # no kick in the last metre
-        self.rpm_kick(needed=self.ref_is_traj and not near_end)
         start_time = self.now()
         status, ok = self.solve_with_failure_handling(x_current, set_x0)
         end_time = self.now()
@@ -249,16 +247,8 @@ class MPCCController(ControllerBase):
             pj = cfg["progress"]["projection"]
             search_window = max(pj["window_min"], self.v_theta * self._dt * pj["window_ticks"])
             theta_proj = self._project_onto_path(p_now, theta_hint=self.theta, window=search_window)
-            theta_old = self.theta
-            if cfg["addons"]["progress_ratchet"]["enabled"]:
-                self.theta = np.clip(max(theta_proj, theta_old), 0.0, self.theta_total)
-            else:
-                self.theta = np.clip(theta_proj, 0.0, self.theta_total)
-            v_theta_solver = float(mpc_solution[self.nmpc.IDX_VTHETA])
-            if cfg["addons"]["progress_speed_floor"]["enabled"]:
-                self.v_theta = max(v_theta_solver, cfg["addons"]["progress_speed_floor"]["value"])
-            else:
-                self.v_theta = v_theta_solver
+            self.theta = float(np.clip(theta_proj, 0.0, self.theta_total))
+            self.v_theta = float(mpc_solution[self.nmpc.IDX_VTHETA])
         end_theta_time = self.now()
         theta_solver = float(self.ocp_solver.get(1, "x")[self.nmpc.IDX_THETA])
 
@@ -334,20 +324,16 @@ class MPCCController(ControllerBase):
         """Parameter vector of one stage (layout in control.NMPC)."""
         ref_row = self.ref[stage, :] if stage < self.ref.shape[0] else self.ref[-1, :]
         return np.r_[ref_row, self._goal_pos,
-                     self.path_t_hat[stage], self.path_theta_hat[stage],
-                     self.path_t_local[stage], self._hull()]
+                     self.path_t_hat[stage], self.path_theta_hat[stage], self._hull()]
 
     def _terminal_params(self, terminal_ref=None):
         if terminal_ref is None:
             terminal_ref = getattr(self, '_terminal_ref', self.ref[-1, :])
         return np.r_[terminal_ref, self._goal_pos,
-                     self.path_t_hat[-1], self.path_theta_hat[-1],
-                     self._terminal_t_local, self._hull()]
+                     self.path_t_hat[-1], self.path_theta_hat[-1], self._hull()]
 
     def _set_stage_params_and_yref(self):
-        """Stage parameters, and the progress-speed target per stage: v_target,
-        ramped down to the floor over the last `distance` of path when
-        addons.end_speed_ramp is on."""
+        """Stage parameters, and the progress-speed target per stage."""
         for stage in range(self.N_horizon):
             self.ocp_solver.set(stage, "p", self._stage_params(stage))
             yref_k = np.zeros(self.nmpc.n_stage_cost)
@@ -355,21 +341,17 @@ class MPCCController(ControllerBase):
             self.ocp_solver.cost_set(stage, "yref", yref_k)
 
     def _progress_target(self, theta_hat):
-        """Progress-speed target at a stage whose reference sits at theta_hat.
-        With addons.end_speed_ramp: v_target ramped down to its floor over the
-        last `distance` of path. Without: v_target, and 0 once the reference
-        has reached the end of the path (theta is bounded by the path length,
-        so the vehicle is asked to stop there)."""
+        """Progress-speed target at a stage whose reference sits at theta_hat:
+        v_target, and 0 once the reference has reached the end of the path
+        (theta is bounded by the path length, so the vehicle is asked to stop
+        there; the brake funnel limits the speed on the way)."""
         if not (self.ref_is_traj and self.theta_total > 0):
             return self._v_target
-        ramp = self.cfg["addons"]["end_speed_ramp"]
         remaining = max(self.theta_total - theta_hat, 0.0)
-        if ramp["enabled"]:
-            return max(ramp["floor"], self._v_target * (remaining / ramp["distance"]))
         return self._v_target if remaining > 1e-6 else 0.0
 
     def _terminal_target(self):
-        if self.cfg["addons"]["end_speed_ramp"]["enabled"] or not self.ref_is_traj:
+        if not self.ref_is_traj:
             return self.cfg["progress"]["terminal_v_theta"]
         th = getattr(self, "_terminal_theta", self.path_theta_hat[-1])
         return min(self.cfg["progress"]["terminal_v_theta"], self._progress_target(th))
@@ -406,8 +388,6 @@ class MPCCController(ControllerBase):
             pass
         if self.ref_is_traj and self.theta_total > 0:
             th = self._project_onto_path(x_current[:3], theta_hint=self.theta, window=2.0)
-            if self.cfg["addons"]["progress_ratchet"]["enabled"]:
-                th = max(th, self.theta)
             self.theta = float(np.clip(th, 0.0, self.theta_total))
             x_current[self.nmpc.IDX_THETA] = self.theta
         self.v_theta = self.cfg["init"]["v_theta"]
@@ -733,12 +713,11 @@ class MPCCController(ControllerBase):
         except Exception:
             path_dist_actual = float("nan")
 
-        # Track h and its slack over the predicted horizon. Slack layout per
-        # stage is [sbx(N_SBX) | sh]; the track constraint's slack is N_SBX + IDX_TRACK.
-        track_h_max = track_su_max = theta_pred_minus_hat_max = float("nan")
-        track_h_stage = track_su_stage = -1
+        # Worst squared local cross-track over the predicted horizon.
+        track_h_max = theta_pred_minus_hat_max = float("nan")
+        track_h_stage = -1
         try:
-            h_max, h_arg, su_max, su_arg, dt_max = -np.inf, -1, -np.inf, -1, 0.0
+            h_max, h_arg, dt_max = -np.inf, -1, 0.0
             for k in range(self.N_horizon + 1):
                 xk = self.ocp_solver.get(k, "x")
                 p_ref_k = self.ref[k, :3] if k < self.ref.shape[0] else self.ref[-1, :3]
@@ -752,19 +731,8 @@ class MPCCController(ControllerBase):
                 theta_hat_k = self.path_theta_hat[k] if k < self.N_horizon else self.path_theta_hat[-1]
                 dt_k = abs(float(xk[self.nmpc.N_PHYS_STATES]) - float(theta_hat_k))
                 dt_max = max(dt_max, dt_k)
-                try:
-                    su_k = self.ocp_solver.get(k, "su")
-                    i_tr = self.nmpc.N_SBX + self.nmpc.IDX_TRACK
-                    if su_k is not None and len(su_k) > i_tr:
-                        sk = float(su_k[i_tr])
-                        if sk > su_max:
-                            su_max, su_arg = sk, k
-                except Exception:
-                    pass
             if h_max > -np.inf:
                 track_h_max, track_h_stage = h_max, h_arg
-            if su_max > -np.inf:
-                track_su_max, track_su_stage = su_max, su_arg
             theta_pred_minus_hat_max = dt_max
         except Exception:
             pass
@@ -798,7 +766,6 @@ class MPCCController(ControllerBase):
             f"{e_c_local0:.4f}",
             f"{path_dist_actual:.4f}",
             f"{track_h_max:.6f}", int(track_h_stage),
-            f"{track_su_max:.6f}", int(track_su_stage),
             f"{theta_pred_minus_hat_max:.4f}",
             f"{t_local0[0]:+.4f}", f"{t_local0[1]:+.4f}", f"{t_local0[2]:+.4f}",
         ]

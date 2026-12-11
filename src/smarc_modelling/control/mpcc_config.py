@@ -1,7 +1,7 @@
 """Load and check the MPCC controller configuration (config/mpcc_default.yaml).
 
 A configuration is a nested dict with the same keys as the default file. A
-user file or a list of dotted overrides ("addons.track_tube.enabled=false")
+user file or a list of dotted overrides ("addons.brake_funnel.enabled=false")
 is merged over the default; unknown keys are an error, so a typo cannot
 silently leave the default in place.
 """
@@ -21,19 +21,10 @@ DEFAULT_PATHS = {
 
 # Order of the stage residuals in control.NMPC.compute_stage_cost.
 STAGE_WEIGHT_KEYS = [
-    "contour_x", "contour_y", "contour_z", "lag", "progress_speed", "heading",
-    "pitch", "speed_sync", "rudder_angle", "stern_angle", "yaw_rate", "prop_balance",
+    "contour_x", "contour_y", "contour_z", "lag", "progress_speed", "heading", "prop_balance",
 ]
 RATE_WEIGHT_KEYS = ["vbs", "lcg", "stern", "rudder", "rpm1", "rpm2", "delta_v_theta"]
-# Add-on switches that act by zeroing stage weights.
-WEIGHT_SWITCHES = {
-    "angle_penalties": ["rudder_angle", "stern_angle"],
-    "yaw_rate_penalty": ["yaw_rate"],
-    "speed_sync": ["speed_sync"],
-    "heading_term": ["heading"],
-    "pitch_term": ["pitch"],
-}
-SLACK_KEYS = ["pos_x", "pos_y", "pos_z", "surge", "theta", "brake", "track", "pitch", "body"]
+SLACK_KEYS = ["surge", "theta", "brake", "pitch", "body"]
 
 
 def _merge(base, over, path=""):
@@ -88,38 +79,14 @@ def load_config(path=None, overrides=None, kind=None):
     return cfg
 
 
-def stage_weights(cfg, apply_switches=True):
-    """Stage-cost weight vector (11) with the add-on switches applied."""
-    w = dict(cfg["weights"])
-    if apply_switches:
-        for addon, keys in WEIGHT_SWITCHES.items():
-            if not cfg["addons"][addon]["enabled"]:
-                for k in keys:
-                    w[k] = 0.0
+def stage_weights(cfg):
+    """Stage-cost weight vector, STAGE_WEIGHT_KEYS order (path mode)."""
+    w = cfg["weights"]
     return [float(w[k]) for k in STAGE_WEIGHT_KEYS]
 
 
 def rate_weights(cfg):
     return [float(cfg["rate_weights"][k]) for k in RATE_WEIGHT_KEYS]
-
-
-def position_box(cfg, walls=None):
-    """(lower[3], upper[3]) for the vehicle centre in the mocap frame (z down).
-
-    `walls` is the platform's {"x": [min, max], "y": [...], "z": [...]}.
-    Without walls, or while bounds.position_box.override is set, the override
-    is used.
-    """
-    pb = cfg["bounds"]["position_box"]
-    if pb.get("override") or walls is None:
-        o = pb["override"]
-        if not o:
-            raise ValueError("position box: override is null and the platform gives no walls")
-        return [o["x"][0], o["y"][0], o["z"][0]], [o["x"][1], o["y"][1], o["z"][1]]
-    m = float(pb["margin"])
-    lo = [float(walls["x"][0]), float(walls["y"][0]) + m, float(pb["surface_z"])]
-    hi = [float(walls["x"][1]) - m, float(walls["y"][1]) - m, float(walls["z"][1]) - m]
-    return lo, hi
 
 
 def build_settings(cfg):

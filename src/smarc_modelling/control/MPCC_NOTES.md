@@ -13,6 +13,9 @@ evidence about the fixed model.
 
 ## Two tangents
 
+(History: the track tube was removed in handoff 07; the lookahead tangent
+stays. See "Add-on review".)
+
 - `t_hat` (lookahead tangent, `addons.lookahead_tangent.distance` ahead of
   `theta_hat`) feeds every cost residual. `t_local_hat` (tangent at
   `theta_hat`) feeds only the track tube.
@@ -35,6 +38,9 @@ evidence about the fixed model.
   `path_dist_actual`, `track_h_*` and `theta_pred_minus_hat_max` exist to see it.
 
 ## Residual design
+
+(History: of these, only the heading residual is left after handoff 07;
+see "Add-on review".)
 
 - **Heading** is `atan2(cross, dot)` of the horizontal projections: one basin,
   maximum cost reverse-aligned. A direction-symmetric form (`sin(yaw_err)`)
@@ -199,6 +205,62 @@ on 0 to 60 rpm, inside that plant's 200 rpm dead band, and nothing moved.
   - a longer tail after the turn does not fit.
 - The 360° loop is retired from acceptance. A full loop at R ≥ 2.4 m
   needs a 4.8 m diameter, the whole 5 m tank width.
+
+## Add-on review (handoff 07, 2b)
+
+### Method
+
+- Start from a plain contouring controller:
+  - contour, lag and progress terms, and the heading term;
+  - only the real limits: actuator bounds and rates, nose/tail against the
+    walls, the platform pitch limit, the surge limit ±0.4 m/s;
+  - VBS and LCG rate weights 5e-3 and 0.2.
+- Add each add-on alone and run 4 cases: straight dive (S) and 90° dive
+  (T), on the physical (p) and the Unity-like (u) plant.
+- Settings: timeout 150 s, 20 s post-completion hold.
+- Traces: `~/dev/traces/pysim/h07/p2/review3` (and `review2`: the same
+  without the heading term).
+- Columns: completed of 4; time (s) as Sp / Su / Tp / Tu; max cross-track
+  (m) after joining, same order.
+
+### Results
+
+| Variant | Purpose (notes, git) | Done | Time (s) | Max cross-track (m) | Decision |
+|---|---|---|---|---|---|
+| plain without the heading term | — | 0/4 | — | — | the heading term is part of the core |
+| plain (heading term) | yaw toward the tangent (one-basin atan2) | 4/4 | 47 / 59 / 104 / 47 | 0.54 / 0.43 / 0.60 / 0.17 | base |
+| + brake funnel | stop at the end: u² ≤ 2a(d + ε) | 4/4 | 39 / 37 / 114 / 48 | **0.21 / 0.12** / 0.60 / 0.17 | **keep**: without it the straight dive runs 0.54 m past the end and reverses at −260 rpm |
+| + lookahead tangent | turn early enough for the next leg | 4/4 | 50 / 39 / **41** / 38 | 0.61 / 0.39 / **0.19** / 0.13 | **keep**: the 90° turn starts on time (physical 104 → 41 s) |
+| + track tube | hard-ish corridor around the path | **3/4** | 47 / 59 / ✗ / 47 | 0.54 / 0.43 / 0.59 / 0.17 | drop: Tp stops 1.3 m short |
+| + angle penalties | keep stern/rudder off the stops | **3/4** | 46 / 47 / 105 / ✗ | 0.53 / 0.43 / 0.46 / 0.53 | drop: Tu stops 1.0 m short |
+| + yaw-rate penalty | damp over-rotation | 4/4 | 47 / 59 / 106 / 47 | same ±0.005 | drop: no effect |
+| + speed sync | tie progress to surge | 4/4 | 47 / 59 / 107 / 47 | same ±0.005 | drop: no effect |
+| + pitch term | pitch along the path slope | 4/4 | 26 / 54 / 111 / 115 | 0.26 / 0.16 / 0.72 / 0.23 | drop: pitch to −25…−28°, 2 % emergency on Tu, 0.28 m depth loss after the end (Sp) |
+| + end speed ramp | slow down over the last 1.5 m | 4/4 | 44 / 60 / 98 / 50 | 0.57 / 0.42 / 0.54 / 0.21 | drop: the brake funnel does this |
+| + progress ratchet | theta never decreases | 4/4 | 47 / 59 / 137 / 47 | 0.54 / 0.43 / 0.50 / 0.17 | drop: Tp 30 s slower |
+| + progress-speed floor | v_theta fed back ≥ 0.1 m/s | 4/4 | 47 / 60 / 105 / 47 | same | drop: no effect |
+| + centre box | box on the vehicle centre | 4/4 | 45 / 57 / 124 / 48 | 0.49 / 0.38 / 0.76 / 0.17 | drop: the nose/tail limits cover the walls (brief) |
+| + RPM kick | leave the zero-thrust stationary point | 4/4 | identical | identical | drop in path mode (kept in area mode) |
+| VBS/LCG rate weights back to 5e-4 / 2e-3 | — | **2/4** | 56 / 35 / ✗ / ✗ | — | **retuned** to 5e-3 / 0.2 |
+
+### Final path configuration
+
+- The plain controller, with the brake funnel and the lookahead tangent.
+- Removed from the code and the config:
+  - the track tube with its `t_local_hat` parameter, and `set_track_radius`;
+  - the pitch, speed-sync, rudder/stern-angle and yaw-rate residuals, with
+    their weights and `smooth_sign_eps`;
+  - the progress ratchet, progress-speed floor and end speed ramp;
+  - the position box (`bounds.limits`, `bounds.position_box`, the slacks
+    `pos_*`; `surface_z` moved to `bounds.body_points`);
+  - the path-mode RPM kick;
+  - `mpcc_h05_depth.yaml`: its rate weights are the default now.
+- The area-turn solver loses the inactive position bounds too. Area R 1.5 m
+  is unchanged (h07 p2/accept, 4/4).
+- The trace keeps `e_c_local`, `track_h_*` (horizon cross-track) and
+  `e_sync` as diagnostics; it loses `track_su_*`.
+- The earlier sections "Two tangents" and "Residual design" describe the
+  removed terms; they stay as history.
 
 ## Reverted experiments (no trace left in the code)
 

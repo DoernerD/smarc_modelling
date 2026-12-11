@@ -82,7 +82,7 @@ def vbs_pos(vbs):
 class UnityPlant:
     def __init__(self, dt=0.01, options=None):
         o = dict(buoyancy="data", vbs_neutral=49.97, actuators="mixed", vbs_law=None, lcg_law=None, blowers=False,
-                 deadband_rpm=None)
+                 deadband_rpm=None, thrust_scale=1.0, damping_scale=1.0)
         o.update(options or {})
         self.opt = o
         self.dt = dt
@@ -143,9 +143,10 @@ class UnityPlant:
             tau += ca.vertcat(Fb, ca.cross(ca.DM(p), Fb))
         # Linear and angular damping on base_link.
         vb = v + ca.cross(w, ca.DM(R_BASE))
-        Fd = -LIN_DAMP * M_BASE * vb
+        ds = float(self.opt["damping_scale"])
+        Fd = -ds * LIN_DAMP * M_BASE * vb
         tau += ca.vertcat(Fd, ca.cross(ca.DM(R_BASE), Fd))
-        tau[3:6] += -ANG_DAMP * ca.DM(I_BASE) * w
+        tau[3:6] += -ds * ANG_DAMP * ca.DM(I_BASE) * w
         # Propellers.
         C_T2C = calculate_dcm_ca(order=[2, 3], angles=[a[2], a[3]])
         t_b = C_T2C @ ca.vertcat(1, 0, 0)
@@ -154,7 +155,7 @@ class UnityPlant:
             n = ca.fmin(ca.fmax(n, -pr["rpm_max"]), pr["rpm_max"])
             if pr["deadband"] > 0:
                 n = ca.if_else(ca.fabs(n) < pr["deadband"], 0, n)
-            F = 0.005 * n * ca.if_else(n < 0, 0.6, 1.0)
+            F = float(self.opt["thrust_scale"]) * 0.005 * n * ca.if_else(n < 0, 0.6, 1.0)
             r = ca.vertcat(PIVOT_X, 0, 0) + C_T2C @ ca.vertcat(pr["x"] - PIVOT_X, 0, 0)
             Fv = F * t_b
             tau += ca.vertcat(Fv, ca.cross(r, Fv))

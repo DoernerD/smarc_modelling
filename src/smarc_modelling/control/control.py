@@ -66,11 +66,11 @@ class NMPC:
     MODEL_NAME = "SAM_equation_system"
 
     # Nonlinear constraints (con_h), path mode.
-    H_NAMES = ["brake", "track", "pitch",
+    H_NAMES = ["brake", "pitch",
                "nose_x", "nose_y", "nose_z", "tail_x", "tail_y", "tail_z"]
-    IDX_BRAKE, IDX_TRACK, IDX_PITCH = 0, 1, 2
-    IDX_BODY = 3
-    N_SBX = 5  # soft state bounds: x, y, z, surge, theta (entries 0-3 and 10 of _idxbx)
+    IDX_BRAKE, IDX_PITCH = 0, 1
+    IDX_BODY = 2
+    N_SBX = 2  # soft state bounds: surge, theta (entries 0 and 7 of _idxbx)
 
     def __init__(self, casadi_model, Ts, N_horizon, update_solver_settings, config=None, walls=None,
                  limits=None, control_period=None):
@@ -178,16 +178,12 @@ class NMPC:
     def body_point_bounds(self, cfg, walls):
         """(lh, uh) of [nose x, y, z, tail x, y, z]: inside the walls by the
         clearance; z from the surface limit to the floor minus the clearance.
-        Inactive unless bounds.limits uses body points."""
-        mode = cfg["bounds"]["limits"]
-        if mode not in ("box", "body_points", "both"):
-            raise ValueError(f"bounds.limits = {mode!r}: box | body_points | both")
-        if mode == "box":
-            return np.full(6, -_INACTIVE), np.full(6, _INACTIVE)
+        These are the only position limits (the box on the vehicle centre was
+        removed in handoff 07)."""
         if walls is None:
-            raise ValueError("bounds.limits uses body points but the platform gives no walls")
+            raise ValueError("the position limits need the platform's walls")
         c = float(cfg["bounds"]["body_points"]["clearance"])
-        sz = float(cfg["bounds"]["position_box"]["surface_z"])
+        sz = float(cfg["bounds"]["body_points"]["surface_z"])
         lo = [walls["x"][0] + c, walls["y"][0] + c, sz]
         hi = [walls["x"][1] - c, walls["y"][1] - c, walls["z"][1] - c]
         return np.array(lo + lo, float), np.array(hi + hi, float)
@@ -220,21 +216,17 @@ class NMPC:
         return -ub, ub
 
     def state_bounds(self, cfg, walls=None):
-        """Position box (soft), surge (soft), commands (hard), v_theta (hard).
-        The box is inactive when bounds.limits = body_points."""
+        """Surge (soft), commands (hard), theta (path mode, soft), v_theta (hard),
+        in _idxbx order."""
         b = cfg["bounds"]
-        if b["limits"] == "body_points":
-            pos_lo, pos_hi = [-_INACTIVE] * 3, [_INACTIVE] * 3
-        else:
-            pos_lo, pos_hi = mpcc_config.position_box(cfg, walls)
         tv = np.deg2rad(float(b["thrust_vector_deg"]))
         surge_min, surge_max = float(b["surge"][0]), float(b["surge"][1])
         conv = sam_actuators.rpm_to_n2 if getattr(self._casadi_model, "thrust_input", "rpm") == "n2" else float
         n2_lo, n2_hi = conv(float(b["rpm"][0])), conv(float(b["rpm"][1]))
         act_lbx = np.array([b["vbs"][0], b["lcg"][0], -tv, -tv, n2_lo, n2_lo], dtype=float)
         act_ubx = np.array([b["vbs"][1], b["lcg"][1], tv, tv, n2_hi, n2_hi], dtype=float)
-        lbx = np.r_[np.array(pos_lo, dtype=float), [surge_min], act_lbx, [0.0]]
-        ubx = np.r_[np.array(pos_hi, dtype=float), [surge_max], act_ubx, [self.v_theta_max(cfg)]]
+        lbx = np.r_[[surge_min], act_lbx, [0.0]]
+        ubx = np.r_[[surge_max], act_ubx, [self.v_theta_max(cfg)]]
         if self.IDX_THETA in self._idxbx():
             # Progress stays on the path: 0 <= theta <= path length (set_theta_max).
             lbx = np.r_[lbx[:-1], [0.0], lbx[-1:]]
@@ -246,16 +238,16 @@ class NMPC:
         return float(cfg["bounds"]["surge"][1])
 
     def _idxbx(self):
-        """Bounded states: position (soft), surge (soft), the six commands,
-        theta (path mode: 0 .. path length, so the linearised reference is
-        never used beyond the end of the path), v_theta."""
-        return np.r_[[0, 1, 2], [7], [13, 14, 15, 16, 17, 18], [self.IDX_THETA], [self.IDX_VTHETA]]
+        """Bounded states: surge (soft), the six commands, theta (path mode:
+        0 .. path length, so the linearised reference is never used beyond the
+        end of the path), v_theta."""
+        return np.r_[[7], [13, 14, 15, 16, 17, 18], [self.IDX_THETA], [self.IDX_VTHETA]]
 
     def _idxsbx(self):
-        """Which entries of _idxbx are soft: position, surge, theta. Theta is
-        soft because x0 carries the previous v_theta: at the end of the path a
-        hard bound made stage 1 infeasible (QP failure)."""
-        return np.r_[np.arange(4), [10]]
+        """Which entries of _idxbx are soft: surge, theta. Theta is soft
+        because x0 carries the previous v_theta: at the end of the path a hard
+        bound made stage 1 infeasible (QP failure)."""
+        return np.array([0, 7])
 
     def set_theta_max(self, solver, theta_max):
         """Upper bound on progress (the path length), stages 1..N."""
@@ -295,13 +287,12 @@ class NMPC:
 
     def _n_params(self):
         # p = [state_ref(nx), control_ref(nu), goal_pos(3), t_hat(3), theta_hat(1),
-        #      t_local_hat(3), hull_nose(1), hull_tail(1)]
-        # t_hat (lookahead tangent) feeds the cost; t_local_hat (tangent at
-        # theta_hat) feeds the track constraint.
+        #      hull_nose(1), hull_tail(1)]
+        # t_hat: the cost tangent (lookahead tangent, addons.lookahead_tangent).
         self.IDX_P_GOAL = self.nx + self.nu
         self.IDX_P_T = self.IDX_P_GOAL + 3
-        self.IDX_P_HULL = self.IDX_P_T + 7     # nose, tail
-        return self.nx + self.nu + 12
+        self.IDX_P_HULL = self.IDX_P_T + 4     # nose, tail
+        return self.nx + self.nu + 9
 
     def stage_weights(self, cfg):
         return mpcc_config.stage_weights(cfg)
@@ -311,9 +302,8 @@ class NMPC:
 
     def _build_cost(self):
         cfg = self.cfg
-        # Stage residual: [e_c_vec(3), e_l, v_theta, e_heading, e_pitch, e_sync,
-        #                  rudder, stern, yaw_rate, prop_balance, u(7)] = 19
-        # Terminal:       [same 12, heave velocity] = 13
+        # Stage residual: [e_c_vec(3), e_l, v_theta, e_heading, prop_balance, u(7)] = 14
+        # Terminal:       [same 7, heave velocity] = 8
         Q = np.diag(np.array(self.stage_weights(cfg)))
         R = np.diag(np.array(mpcc_config.rate_weights(cfg)))
         y = self.compute_stage_cost(self.model.x, self.model.u, self.model.p, terminal=False)
@@ -340,32 +330,25 @@ class NMPC:
         g = p[self.IDX_P_GOAL:self.IDX_P_GOAL + 3]
         dist_to_goal = ca.sqrt(ca.sumsqr(x[:3] - g) + float(cfg["ocp"]["goal_dist_eps"]))
         brake_h = x[7] ** 2 - 2.0 * a_brake * (dist_to_goal + d_eps)
-        # Track tube: squared cross-track distance from p_ref, perpendicular to
-        # the LOCAL tangent, <= radius^2.
-        t_local = p[self.IDX_P_T + 4:self.IDX_P_T + 7]
-        d = x[:3] - p[:3]
-        e_c = d - ca.dot(d, t_local) * t_local
-        h_track = ca.dot(e_c, e_c)
         # Pitch limit on sin(pitch) = -fwd_z (valid only while |pitch| < 90 deg).
         h_pitch = -self.forward_axis(x)[2]
         nose, tail = self.body_points(x, p[self.IDX_P_HULL], p[self.IDX_P_HULL + 1])
-        return [brake_h, h_track, h_pitch] + nose + tail
+        return [brake_h, h_pitch] + nose + tail
 
     def h_bounds(self, cfg, walls=None):
         walls = self.walls if walls is None else walls
         a = cfg["addons"]
-        lh = np.array([-_INACTIVE, 0.0, 0.0])
-        uh = np.array([0.0, 0.0, 0.0])
+        lh = np.array([-_INACTIVE, 0.0])
+        uh = np.array([0.0, 0.0])
         if not a["brake_funnel"]["enabled"]:
             uh[0] = _INACTIVE
-        uh[1] = float(a["track_tube"]["radius"]) ** 2 if a["track_tube"]["enabled"] else _INACTIVE
         s = self.pitch_bound(cfg)
-        lh[2], uh[2] = -s, s
+        lh[1], uh[1] = -s, s
         blo, bhi = self.body_point_bounds(cfg, walls)
         return np.r_[lh, blo], np.r_[uh, bhi]
 
     def slack_order(self):
-        return ["pos_x", "pos_y", "pos_z", "surge", "theta", "brake", "track", "pitch"] + ["body"] * 6
+        return ["surge", "theta", "brake", "pitch"] + ["body"] * 6
 
     def slack_penalties(self, cfg):
         s = cfg["slack"]
@@ -406,9 +389,13 @@ class NMPC:
         """
         Stage and terminal cost residuals.
 
-          Stage:    [e_c_vec(3), e_l, v_theta, e_heading, e_pitch, e_sync,
-                     rudder, stern, yaw_rate, prop_balance, u_phys(6), delta_v_theta] = 19
-          Terminal: [same first 12, heave velocity w] = 13
+          Stage:    [e_c_vec(3), e_l, v_theta, e_heading, prop_balance,
+                     u_phys(6), delta_v_theta] = 14
+          Terminal: [same first 7, heave velocity w] = 8
+
+        Handoff 07 removed the pitch, speed-sync, rudder/stern-angle and
+        yaw-rate residuals (add-on review, MPCC_NOTES.md): pitch follows from
+        the contour error in z, and none of them was needed in a test.
 
         prop_balance = s1 - s2 (n2 units): the two propellers' thrusts add up,
         so without it their split is free; the solver then ran them against
@@ -416,13 +403,11 @@ class NMPC:
         a deadband on one propeller its request could sit inside the deadband
         while the other made up for it.
 
-        All residuals use t_hat, the lookahead tangent; the track constraint
-        uses the local tangent. See MPCC_NOTES.md for why e_heading is the
-        one-basin atan2 form and e_sync is signed.
+        All residuals use t_hat, the lookahead tangent. See MPCC_NOTES.md for
+        why e_heading is the one-basin atan2 form.
 
         Valid while |pitch| < 90 deg: e_heading uses the horizontal projection
-        of the forward axis (undefined at +/-90 deg, gradient ~ 1/cos(pitch)),
-        e_pitch compares sines (sensitivity ~ cos(pitch)).
+        of the forward axis (undefined at +/-90 deg, gradient ~ 1/cos(pitch)).
         """
         p_ref = p[:3]
         t_hat = p[self.IDX_P_T:self.IDX_P_T + 3]
@@ -435,22 +420,14 @@ class NMPC:
         e_l = ca.dot(pos_diff, t_hat)
         e_c_vec = pos_diff - e_l * t_hat
 
-        fwd_x, fwd_y, fwd_z = self.forward_axis(x)
-        cos_align = fwd_x * t_hat[0] + fwd_y * t_hat[1] + fwd_z * t_hat[2]
+        fwd_x, fwd_y, _ = self.forward_axis(x)
 
         # Signed yaw error to the tangent's horizontal projection.
         h_dot = fwd_x * t_hat[0] + fwd_y * t_hat[1]
         h_cross = fwd_x * t_hat[1] - fwd_y * t_hat[0]
         e_heading = ca.atan2(h_cross, h_dot)
 
-        # Pitch error; the nose-pitch sign follows the travel direction (smooth sign of cos_align).
-        smooth_sign = cos_align / ca.sqrt(cos_align**2 + float(self.cfg["ocp"]["smooth_sign_eps"]))
-        e_pitch = smooth_sign * (-fwd_z) - (-t_hat[2])
-
-        v_theta = x[self.IDX_VTHETA]
-        e_sync = v_theta - x[7] * cos_align
-
-        common = [e_c_vec, e_l, v_theta, e_heading, e_pitch, e_sync, x[16], x[15], x[12], x[17] - x[18]]
+        common = [e_c_vec, e_l, x[self.IDX_VTHETA], e_heading, x[17] - x[18]]
         if terminal:
             return ca.vertcat(*common, x[9])
         return ca.vertcat(*common, u[:self.N_PHYS_CONTROLS], u[self.N_PHYS_CONTROLS])
@@ -531,17 +508,6 @@ class NMPC:
         self.apply_runtime_settings(solver)
         return solver
 
-    def set_track_radius(self, solver, r_track, stages=None):
-        """Change the track tube radius at run time (scalar, or one per stage)."""
-        if stages is None:
-            stages = range(1, self.N_horizon + 1)
-        r_sq = np.atleast_1d(np.asarray(r_track, dtype=float)) ** 2
-        broadcast = r_sq.size == 1
-        for i, k in enumerate(stages):
-            uh = solver.constraints_get(k, "uh")
-            uh[self.IDX_TRACK] = float(r_sq[0] if broadcast else r_sq[i])
-            solver.constraints_set(k, "uh", uh)
-
 
 class AreaTurnNMPC(NMPC):
     """Area-turn mode: change heading by a given angle while the nose and the
@@ -589,7 +555,7 @@ class AreaTurnNMPC(NMPC):
     option.
     """
     MODEL_NAME = "SAM_area_turn"
-    N_SBX = 4  # soft state bounds: x, y, z, surge
+    N_SBX = 1  # soft state bound: surge
     H_NAMES = ["pitch", "nose_x", "nose_y", "nose_z", "tail_x", "tail_y", "tail_z",
                "circle_nose", "circle_tail", "speed", "cross_offset"]
     IDX_PITCH = 0
@@ -626,8 +592,9 @@ class AreaTurnNMPC(NMPC):
         return float(np.deg2rad(cfg["progress"]["turn_rate_max_deg"]))
 
     def _idxbx(self):
-        """As before handoff 07: theta (the heading change) is not bounded."""
-        return np.r_[[0, 1, 2], [7], [13, 14, 15, 16, 17, 18], [self.IDX_VTHETA]]
+        """Surge, the six commands, v_theta; theta (the heading change) is not
+        bounded."""
+        return np.r_[[7], [13, 14, 15, 16, 17, 18], [self.IDX_VTHETA]]
 
     def _idxsbx(self):
         return np.arange(self.N_SBX)
@@ -691,7 +658,7 @@ class AreaTurnNMPC(NMPC):
                 np.r_[uh, bhi, [r_in**2, r_in**2, vmax**2, cm]])
 
     def slack_order(self):
-        return (["pos_x", "pos_y", "pos_z", "surge", "pitch"]
+        return (["surge", "pitch"]
                 + ["body"] * 6 + ["area", "area", "speed", "cross"])
 
     # ---------------- diagnostics ----------------

@@ -41,10 +41,12 @@ ocp:                                  # [R] whole section
     qp_tol: 1.0e-6
     globalization: MERIT_BACKTRACKING
     levenberg_marquardt: 1.0e-2
-  smooth_sign_eps: 1.0e-4             # regulariser of sign(cos_align) in the pitch residual
   goal_dist_eps: 1.0e-4               # regulariser under the sqrt of the brake-funnel goal distance
 
 # Stage cost weights (diagonal of W). Residual order is fixed by the formulation.
+# Handoff 07 add-on review (MPCC_NOTES.md, "Add-on review"): the pitch,
+# speed-sync, rudder/stern-angle and yaw-rate terms were removed; the contouring
+# cost (contour, lag, progress) plus the heading term follows both test paths.
 weights:
   contour_x: 700.0                    # cross-track error, x component
   contour_y: 700.0                    # cross-track error, y component
@@ -52,19 +54,14 @@ weights:
   lag: 80.0                           # along-track error
   progress_speed: 50.0                # (v_theta - target)^2; target set per stage, see progress
   heading: 300.0                      # yaw error to the path tangent (atan2 form)
-  pitch: 1000.0                       # pitch error to the path tangent
-  speed_sync: 120.0                   # v_theta - u*cos(align)
-  rudder_angle: 500.0                 # rudder deflection
-  stern_angle: 200.0                  # stern deflection
-  yaw_rate: 20.0                      # body yaw rate r
   prop_balance: 1.0e-3                # (s1 - s2)^2, propeller requests in n2 units: fixes the split
                                       # between the two propellers (handoff 07; see control.py)
   terminal_heave: 50.0                # terminal stage only: heave velocity w
 
 # Control-rate weights (stage cost on u).
 rate_weights:
-  vbs: 5.0e-4
-  lcg: 2.0e-3
+  vbs: 5.0e-3                         # handoff 07 (was 5e-4): with 5e-4 and 2e-3 the 90-degree dive
+  lcg: 2.0e-1                         # failed on both plants (VBS/LCG pitch limit cycle; h07 p2/review3)
   stern: 5.0e-1
   rudder: 2.0
   rpm1: 1.0e-8
@@ -84,22 +81,11 @@ bounds:
   lcg: [0.0, 100.0]
   thrust_vector_deg: 7.0              # +/- stern and rudder
   rpm: [-500.0, 450.0]                # also the publish clip (the solver bounds n|n| accordingly)
-  # Which position limits are active: box (the vehicle centre, position_box),
-  # body_points (nose and tail against the platform walls, body_points) or both.
-  limits: box
+  # Position limits: nose and tail against the platform walls (soft). The box
+  # on the vehicle centre was removed in handoff 07 (add-on review).
   body_points:
     clearance: 0.3                    # m, nose and tail to each wall and to the floor
-  position_box:
-    # Box on the vehicle centre, derived from the platform's tank walls shrunk by
-    # `margin`, except: x_min sits on the start wall and z_min is `surface_z`
-    # (above the surface; not a wall). (The wall and depth locks that used to
-    # raise x_min / z_min were removed in handoff 06: inactive in every run.)
-    margin: 0.5
-    surface_z: -0.5
-    # The box used until now. It cannot be reproduced by one margin (it needs
-    # 1.0 at x_max, 0.5 at y, 0.3 at z_max), so it overrides the derived box
-    # while set. Set to null to use the walls and the margin.
-    override: {x: [0.0, 8.0], y: [-2.0, 2.0], z: [-0.5, 2.7]}
+    surface_z: -0.5                   # m, upper z limit (above the surface; not a wall)
 
 # Slack penalties on soft constraints: [quadratic Z, linear z], both sides.
 # Sized against the stage cost (largest weights ~1e3 on residuals of order
@@ -110,48 +96,31 @@ bounds:
 # up to [1e9, 1e7]: a 0.5 m box violation then cost ~1e8 per stage and the QP
 # failed (Unity 360 run, handoff 04).
 slack:
-  pos_x: [1.0e3, 1.0e4]               # per m
-  pos_y: [1.0e3, 1.0e4]
-  pos_z: [1.0e3, 1.0e4]
   surge: [1.0e3, 1.0e4]               # per m/s
   theta: [1.0e3, 1.0e4]               # per m of progress past the end of the path
   brake: [1.0e3, 1.0e3]               # per m^2/s^2
-  track: [1.0e3, 1.0e4]               # per m^2
   pitch: [1.0e3, 1.0e4]               # per unit of sin(pitch)
   body: [1.0e3, 1.0e4]                # per m, nose and tail limits
 
-# Add-ons. Each can be switched off at run time.
+# Add-ons. Each can be switched off at run time. Handoff 07 review: kept the
+# ones a test needed (brake funnel: stops at the end of the path instead of
+# 0.5 m past it; lookahead tangent: the 90-degree dive turns on time). Removed:
+# track tube, angle penalties, yaw-rate penalty, speed sync, pitch term, end
+# speed ramp, progress ratchet, progress-speed floor, centre box, RPM kick.
 addons:
   brake_funnel:                       # u^2 <= 2*a_brake*(goal distance along the path + d_eps)
     enabled: true
     a_brake: 0.01                     # [R] m/s^2
     d_eps: 0.5                        # [R] m
-  track_tube:                         # soft |cross-track (local tangent)| <= radius
-    enabled: true
-    radius: 0.5
   pitch_limit:                        # soft |pitch| <= the platform's limits.pitch_max_deg (DVL bottom lock)
     enabled: true
-  angle_penalties: {enabled: true}    # weights.rudder_angle and weights.stern_angle
-  yaw_rate_penalty: {enabled: true}   # weights.yaw_rate
-  speed_sync: {enabled: true}         # weights.speed_sync
-  heading_term: {enabled: true}       # weights.heading
-  pitch_term: {enabled: true}         # weights.pitch
   lookahead_tangent:                  # cost tangent taken `distance` ahead; off = local tangent everywhere
     enabled: true
     distance: 0.3                     # m of arc length
-  end_speed_ramp:                     # progress-speed target ramps down over the last `distance` of path
-    enabled: true
-    distance: 1.5                     # m
-    floor: 0.1                        # m/s, lowest ramp target
-  progress_ratchet: {enabled: true}   # theta from projection may not decrease
-  progress_speed_floor:               # v_theta fed back to the solver is at least `value`
-    enabled: true
-    value: 0.1                        # m/s
 
-# Propellers (handoff 07). The solver's propeller inputs are in n2 units,
-# s = n|n| / 500 (thrust is linear in s, so the model is smooth through zero
-# thrust for a physical reason); the RPM command is mapped from s outside the
-# solver (controller_base.ThrusterMap). Per propeller the platform file gives a
+# Propellers (handoff 07). The solver's propeller inputs are in the units of
+# ocp.thrust_input (path mode: rpm); the published RPM comes from the request
+# outside the solver (controller_base.ThrusterMap). Per propeller the platform file gives a
 # deadband (thruster_deadband_rpm). A request below it is realised as pulses at
 # deadband + on_margin_rpm whose average n|n| equals the request (first-order
 # sigma-delta), each pulse and each gap at least min_dwell_s long, so the
@@ -182,13 +151,11 @@ completion:                           # COMPLETED after `debounce` ticks with al
 
 init:                                 # first solve of a mission
   v_theta: 0.1                        # m/s, initial progress speed (state and warm start)
-  rpm_warm: 300.0                     # RPM in the warm start (stages 1..N) and the kick
+  rpm_warm: 300.0                     # RPM in the warm start (stages 1..N)
   delta_v_theta: 0.1                  # warm-start progress acceleration
   warmup_solves: 5
-  # Thrust ~ rpm*|rpm|: an all-zero RPM horizon is a stationary point of the
-  # solver. Below this |rpm| on every stage (and not near the end) the RPM
-  # guess of stages 1..N is reset to rpm_warm (controller_base.rpm_kick). 0 = off.
-  rpm_kick_below: 20.0
+  # (The RPM kick, init.rpm_kick_below, is area-turn only since handoff 07: in
+  # the path tests it never changed a run, h07 p2/review3.)
 
 recovery:                             # on solver failure
   light_solves: 3                     # extra SQP iterations on the current iterate

@@ -11,7 +11,7 @@
 # Tuning record (Python sim, R = 2.0 m, runs ~/dev/traces/pysim/h05/d_tune1-9):
 # progress_speed 2e3 -> 2e4 and heading 300 -> 3000: the turn advances at all;
 # area/speed/body slacks 1e3/1e4 -> 1e4/1e5: the hull stays inside the circle;
-# depth 5000, pitch 3000 and the VBS/LCG rate weights of mpcc_h05_depth.yaml:
+# depth 5000, pitch 3000 and the VBS/LCG rate weights of mpcc_h05_depth.yaml (handoff 05; the path default since handoff 07):
 # depth holds on the Unity-like plant; rpm rate weights 1e-5: fewer reversals;
 # step 0.15 x 60: no integrator NaN (0.3 s steps fail), solve p95 ~45 ms.
 #
@@ -94,8 +94,8 @@ weights:
   terminal_scale: 1.0                 # terminal weights = stage weights * this
 
 rate_weights:
-  vbs: 5.0e-3                         # as mpcc_h05_depth.yaml
-  lcg: 2.0e-1                         # as mpcc_h05_depth.yaml (LCG swing on the Unity-like plant)
+  vbs: 5.0e-3                         # as the path default (handoff 07)
+  lcg: 2.0e-1                         # as the path default (LCG swing on the Unity-like plant)
   stern: 5.0e-1
   rudder: 0.5
   rpm1: 1.0e-3                        # per (n2 unit/s)^2. 1e-5 before handoff 07; with the n2 input the
@@ -113,18 +113,11 @@ bounds:
   lcg: [0.0, 100.0]
   thrust_vector_deg: 7.0
   rpm: [-500.0, 450.0]
-  limits: body_points                 # nose and tail against the platform walls
-  body_points:
+  body_points:                        # nose and tail against the platform walls
     clearance: 0.3
-  position_box:                       # only used with limits: box | both
-    margin: 0.5
-    surface_z: -0.5
-    override: null
+    surface_z: -0.5                   # m, upper z limit (above the surface; not a wall)
 
 slack:
-  pos_x: [1.0e3, 1.0e4]
-  pos_y: [1.0e3, 1.0e4]
-  pos_z: [1.0e3, 1.0e4]
   surge: [1.0e3, 1.0e4]
   pitch: [1.0e3, 1.0e4]
   body: [1.0e4, 1.0e5]                # per m
