@@ -262,6 +262,58 @@ on 0 to 60 rpm, inside that plant's 200 rpm dead band, and nothing moved.
 - The earlier sections "Two tangents" and "Residual design" describe the
   removed terms; they stay as history.
 
+## Missions: path and area-turn segments (handoff 07, Part 3)
+
+### Structure
+
+- `mission.py` `MissionController` runs a list of segments. Each segment
+  is a full `MPCCController` (path) or `AreaTurnController`, built at
+  start.
+- The ROS node (`mission` parameter) and the sim (`--mission`) run the
+  same class.
+- The ROS trigger (`set_path`) starts the mission; the path the client
+  sends is ignored.
+
+### Handover
+
+- When a segment completes, the mission publishes the neutral state for
+  `hold_s`.
+- During the hold the next segment already steps every tick from the
+  measured state (seeding, warm-up solves). What it commands is
+  discarded, and its actuator memory is overwritten with what was really
+  published.
+- It takes over once the hold is over and its last `warm_successes`
+  solves succeeded.
+- The actuator state carries over: published commands, the actuator
+  position estimates, the propeller requests and the dead-band pulse
+  state.
+
+### Hold length
+
+- With `hold_s` 3 s, 1 of 12 Python runs stalled at 139° of the 180°
+  turn: physical plant, start A (h07 p3/missions).
+  - It sat with the heading on the reference and the propellers
+    opposing, and the watchdog found nothing better.
+- The same run completes with any of these [V: p3/diag]:
+  - a 6 s hold;
+  - `ramp_deg` 15 or 60 (instead of 30);
+  - propeller rate weight 1e-2.
+- So it is a fragile equilibrium, not a limit.
+- The missions use `hold_s` 6. That changes no mode default.
+  12/12 Python runs complete (p3/missions_hold6).
+
+### Missions
+
+- Mission 1, `dive_turn180_return`: path `mission_out` from (1.0, 0) at
+  the surface to (4.5, 0) at 1.5 m (max slope 30°); 180° turn in a
+  1.5 m-radius area at (4.5, 0); path `mission_back` to (1.5, 0) at
+  1.5 m.
+- Mission 2, `dive_turn360_continue`: the same dive; 360° turn; path
+  `mission_on` to (7.0, 0).
+- The area turn completes within `heading_tol_deg` of the target, so it
+  ends 176–179° (180) or 355–359° (360). The next path segment starts
+  from there; its start offset is 0.2–0.6 m from the path.
+
 ## Reverted experiments (no trace left in the code)
 
 - **Gated anti-reverse residual** `straight_gate * max(0, -u)`, weight 100:

@@ -1,0 +1,10 @@
+# Handoff 07 mission 1: dive along a path to 1.5 m in mid-tank, turn 180 deg
+# inside a 1.5 m-radius area, return along a path toward the start.
+mission:
+  hold_s: 6.0                       # neutral hold between segments (3 s: one of 12 Python runs stalled at 139 deg of the 180 turn, h07 p3)
+  warm_successes: 3
+  segments:
+    - {type: path, path: mission_out.csv}
+    - type: area_turn
+      overrides: ["area.centre=[4.5, 0.0]", area.radius=1.5, area.depth=1.5, area.heading_change_deg=180, area.direction=1]
+    - {type: path, path: mission_back.csv}

@@ -296,6 +296,8 @@ def run(spec):
     from smarc_modelling.control.mpcc_config import load_config
     from smarc_modelling.control.mpcc_controller import TRACE_HEADER, MPCCController
 
+    if spec.get("mission"):
+        return run_mission(spec)
     name = spec.get("name", "run")
     path_name = str(spec.get("path", "360"))
     cfg = load_config(spec.get("config"), spec.get("overrides") or [], kind=spec.get("mode"))
@@ -746,6 +748,231 @@ def plot(P, cols, ctrl, summary, fname):
     plt.close(fig)
 
 
+# ---------------------------------------------------------------- missions
+
+MISSION_START = [1.24, 0.0, 0.36, 0.0]
+
+
+def run_mission(spec):
+    """Mission run (control/mission.py): spec mission (file or dict), plant
+    options as run(), start, timeout, post_s. Output as run(); plant.csv has
+    the segment and the mission state per tick."""
+    from smarc_modelling.control.mission import MissionController
+    from smarc_modelling.control.mpcc_controller import TRACE_HEADER
+    name = spec.get("name", "mission")
+    platform = platform_for(spec)
+    walls = platform["walls"]
+    rate = float(spec.get("rate", 0.1))
+    timeout = float(spec.get("timeout", 900.0))
+    out = spec.get("out") or os.path.join(os.path.expanduser("~/dev/traces/pysim"),
+                                          f"{name}_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}")
+    os.makedirs(out, exist_ok=True)
+    logs = []
+    t_wall0 = time.time()
+    mc = MissionController(spec["mission"], walls=walls, limits=platform, rate=rate,
+                           model_params=spec.get("model_set"),
+                           log=lambda lvl, msg: logs.append((lvl, msg)) if lvl in ("warn",) or msg.startswith("Mission")
+                           else None)
+    for c in mc.ctrls:
+        if hasattr(c, "watchdog_blocking"):
+            c.watchdog_blocking = True
+    t_setup = time.time() - t_wall0
+    plant = make_plant(spec)
+    sx, sy, sz, syaw = spec.get("start") or MISSION_START
+    plant.reset(sx, sy, sz, syaw)
+    start_info = pre_trigger(plant, mc.ctrls[0].cfg, spec)
+    trace_f = open(os.path.join(out, "trace.csv"), "w", newline="")
+    tw = csv.writer(trace_f)
+    tw.writerow(TRACE_HEADER + ["segment", "mission_state"])
+    rows, statuses, solve_times, completed, t = [], [], [], False, 0.0
+    states = {"RUNNING": 0, "HOLD": 1, "DONE": 2}
+    t_loop0 = time.time()
+    while t < timeout:
+        x13 = plant.x.copy()
+        res = mc.step(x13, plant.feedback("vbs"), plant.feedback("lcg"), trace_time=lambda: (t, t_wall0 + t))
+        cmd = res.command
+        statuses.append(res.status)
+        solve_times.append(res.solve_time)
+        if res.trace_row is not None:
+            tw.writerow(res.trace_row)
+        roll, pitch, yaw = euler_deg(x13[3:7])
+        rows.append([t] + list(x13) + [roll, pitch, yaw] + [plant.act[k] for k in ACT_KEYS]
+                    + [float(cmd[k]) for k in ACT_KEYS]
+                    + [res.segment, states[res.mission_state], res.status, int(res.emergency)])
+        if mc.completed:
+            completed = True
+            break
+        plant.advance(cmd, rate)
+        t += rate
+    trace_f.close()
+    t_run = time.time() - t_loop0
+    cols = (["t", "x", "y", "z", "qw", "qx", "qy", "qz", "u", "v", "w", "p", "q", "r",
+             "roll_deg", "pitch_deg", "yaw_deg"] + [f"act_{k}" for k in ACT_KEYS]
+            + [f"cmd_{k}" for k in ACT_KEYS] + ["segment", "mission_state", "status", "emergency"])
+    eom, end_cmd = end_state(mc.ctrls[0].cfg, platform)
+    n_run = len(rows)
+    if completed and float(spec.get("post_s", 0.0)) > 0:
+        t_end, seg = t, mc.segment
+
+        def row_of(tp, x):
+            r, pch, yw = euler_deg(x[3:7])
+            return ([t_end + tp] + list(x) + [r, pch, yw] + [plant.act[k] for k in ACT_KEYS]
+                    + [float(end_cmd[k]) for k in ACT_KEYS] + [seg, 3, 99, 0])
+        rows += post_phase(plant, end_cmd, rate, float(spec["post_s"]), row_of)
+    P = np.array(rows)
+    with open(os.path.join(out, "plant.csv"), "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(cols)
+        w.writerows(P.tolist())
+    c = {k: i for i, k in enumerate(cols)}
+    summary = summarize_mission(P[:n_run], c, mc, completed, statuses, solve_times, rate, walls)
+    summary.update(name=name, mode="mission", mission=spec["mission"] if isinstance(spec["mission"], str) else "dict",
+                   plant=spec.get("plant", "physical"), thrust_scale=float(spec.get("thrust_scale", 1.0)),
+                   damping_scale=float(spec.get("damping_scale", 1.0)), deadband_rpm=platform.get("thruster_deadband_rpm"),
+                   start=[sx, sy, sz, syaw], warnings=len([1 for l, _ in logs if l == "warn"]),
+                   events=[f"{tk * rate:.1f} s: {e}" for tk, e in mc.events],
+                   end_of_mission=eom, post=post_summary(rows[n_run:], c, P[n_run - 1, c["z"]]),
+                   wall_time_s=round(t_run, 1), setup_time_s=round(t_setup, 1), out=out, **start_info)
+    with open(os.path.join(out, "warnings.txt"), "w") as f:
+        f.writelines(f"{m}\n" for _, m in logs)
+    with open(os.path.join(out, "summary.json"), "w") as f:
+        json.dump(summary, f, indent=1)
+    if spec.get("plot", True):
+        plot_mission(P, c, mc, summary, os.path.join(out, "plot.png"))
+    return summary
+
+
+def summarize_mission(P, c, mc, completed, statuses, solve_times, rate, walls):
+    """Per segment: path metrics (cross-track to the segment's path while it
+    runs, end distance and angle when it completes) or area-turn metrics
+    (swept radius of nose and tail about the centre, clearance to the area
+    and to the walls, heading change done); whole mission: depth and pitch,
+    failures, emergency time."""
+    seg_col, st_col = P[:, c["segment"]].astype(int), P[:, c["mission_state"]].astype(int)
+    t = P[:, c["t"]]
+    st = np.array(statuses)
+    L = (mc.ctrls[0].nmpc.limits["hull_nose"], mc.ctrls[0].nmpc.limits["hull_tail"])
+    nose, tail = body_points_xy(P, c, L)
+    wall = np.minimum.reduce([np.minimum(p[:, 0] - walls["x"][0], walls["x"][1] - p[:, 0]) for p in (nose, tail)]
+                             + [np.minimum(p[:, 1] - walls["y"][0], walls["y"][1] - p[:, 1]) for p in (nose, tail)]
+                             + [walls["z"][1] - p[:, 2] for p in (nose, tail)])
+    segs = []
+    for i, ctl in enumerate(mc.ctrls):
+        m = (seg_col == i) & (st_col != 1)
+        hold = (seg_col == i) & (st_col == 1)
+        d = dict(index=i, type=mc.mission["segments"][i]["type"], ticks=int(m.sum()),
+                 hold_s=round(float(hold.sum()) * rate, 1))
+        if not m.any():
+            segs.append(d)
+            continue
+        d.update(t_start=round(float(t[m][0]), 1), t_end=round(float(t[m][-1]), 1),
+                 time_s=round(float(t[m][-1] - t[m][0]) + rate, 1),
+                 done=bool(i < mc.segment or completed),
+                 fail_frac=round(float(np.mean(st[:len(P)][m] != 0)), 4),
+                 emergency_s=round(float(P[m, c["emergency"]].sum()) * rate, 1),
+                 min_clear_walls_m=round(float(wall[m].min()), 3),
+                 depth_range_m=[round(float(P[m, c["z"]].min()), 2), round(float(P[m, c["z"]].max()), 2)],
+                 pitch_range_deg=[round(float(P[m, c["pitch_deg"]].min()), 1), round(float(P[m, c["pitch_deg"]].max()), 1)])
+        if d["type"] == "path":
+            s_ = np.linspace(0.0, ctl.theta_total, 3000)
+            sp = np.column_stack((ctl._spl_x(s_), ctl._spl_y(s_), ctl._spl_z(s_)))
+            pos = P[m][:, [c["x"], c["y"], c["z"]]]
+            dist = np.array([np.sqrt(((sp - p) ** 2).sum(1)).min() for p in pos])
+            joined = np.flatnonzero(dist < 0.1)
+            dj = dist[joined[0]:] if joined.size else dist
+            ee = getattr(ctl, "end_errors", None) or {}
+            d.update(cross_track_max_m=round(float(dj.max()), 3), cross_track_rms_m=round(float(np.sqrt(np.mean(dj ** 2))), 3),
+                     start_offset_m=round(float(dist[0]), 3),
+                     end_dist_m=round(float(ee.get("dist", float("nan"))), 3),
+                     end_angle_deg=round(float(ee.get("angle_deg", float("nan"))), 1))
+        else:
+            cen = ctl.centre
+            r_n = np.linalg.norm(nose[m][:, :2] - cen, axis=1)
+            r_t = np.linalg.norm(tail[m][:, :2] - cen, axis=1)
+            R = float(ctl.cfg["area"]["radius"])
+            sw = float(max(r_n.max(), r_t.max()))
+            d.update(radius_m=R, heading_change_deg=float(ctl.cfg["area"]["heading_change_deg"]),
+                     turned_deg=round(float(np.degrees(ctl.turned)), 1), swept_radius_m=round(sw, 3),
+                     min_clear_area_m=round(R - sw, 3), stall_switches=int(ctl.stall_switches),
+                     depth_dev_max_m=round(float(np.abs(P[m, c["z"]] - ctl.z_ref).max()), 3))
+        segs.append(d)
+    stime = np.array(solve_times)
+    return dict(completed=bool(completed), time_s=round(float(t[-1]), 1), segments_done=int(mc.segment + completed),
+                segments=segs,
+                depth_range_m=[round(float(P[:, c["z"]].min()), 2), round(float(P[:, c["z"]].max()), 2)],
+                pitch_range_deg=[round(float(P[:, c["pitch_deg"]].min()), 1), round(float(P[:, c["pitch_deg"]].max()), 1)],
+                min_clear_walls_m=round(float(wall.min()), 3),
+                solver_fail_frac=round(float(np.mean(st != 0)), 4),
+                solver_fails=int(np.sum(st != 0)),
+                emergency_s=round(float(P[:, c["emergency"]].sum()) * rate, 1),
+                hold_s=round(float(np.sum(st_col == 1)) * rate, 1),
+                solve_time_p95_ms=round(1000 * float(np.percentile(stime, 95)), 1),
+                in_deadband=deadband_summary(P, c, rate), ticks=len(P))
+
+
+def plot_mission(P, c, mc, summary, fname):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    t = P[:, c["t"]]
+    seg = P[:, c["segment"]].astype(int)
+    hold = P[:, c["mission_state"]] == 1
+    fig = plt.figure(figsize=(15, 11), layout="constrained")
+    gs = fig.add_gridspec(4, 2)
+    ax = fig.add_subplot(gs[0:2, 0])
+    W = summary.get("walls") or TANK_WALLS
+    ax.plot([W["y"][0], W["y"][1], W["y"][1], W["y"][0], W["y"][0]],
+            [W["x"][0], W["x"][0], W["x"][1], W["x"][1], W["x"][0]], color="k", lw=0.8)
+    L = (mc.ctrls[0].nmpc.limits["hull_nose"], mc.ctrls[0].nmpc.limits["hull_tail"])
+    nose, tail = body_points_xy(P, c, L)
+    for i, ctl in enumerate(mc.ctrls):
+        if mc.mission["segments"][i]["type"] == "path":
+            s_ = np.linspace(0, ctl.theta_total, 400)
+            ax.plot(ctl._spl_y(s_), ctl._spl_x(s_), color="0.6", lw=2.5, alpha=0.7)
+        else:
+            th = np.linspace(0, 2 * np.pi, 200)
+            R = float(ctl.cfg["area"]["radius"])
+            if ctl.centre is not None:
+                ax.plot(ctl.centre[1] + R * np.sin(th), ctl.centre[0] + R * np.cos(th), "k--", lw=0.8)
+    for i in range(0, len(P), max(1, len(P) // 150)):
+        col = plt.cm.tab10(seg[i] % 10)
+        ax.plot([tail[i, 1], nose[i, 1]], [tail[i, 0], nose[i, 0]], color=col, lw=0.6, alpha=0.6)
+    for i in range(len(mc.ctrls)):
+        m = seg == i
+        ax.plot(P[m, c["y"]], P[m, c["x"]], color=plt.cm.tab10(i % 10), lw=1.2, label=f"segment {i}")
+    ax.set_aspect("equal")
+    ax.set_xlabel("y (m)")
+    ax.set_ylabel("x (m)")
+    ax.legend(fontsize=7, frameon=False)
+    ax.set_title("Top view (hull every few ticks)")
+
+    def shade(ax):
+        for i in np.flatnonzero(np.diff(np.r_[0, hold.astype(int), 0]) == 1):
+            j = i + np.flatnonzero(~hold[i:])[0] if (~hold[i:]).any() else len(hold) - 1
+            ax.axvspan(t[i], t[min(j, len(t) - 1)], color="0.85")
+        e = P[:, c["emergency"]] > 0
+        if e.any():
+            ax.plot(t[e], np.full(e.sum(), ax.get_ylim()[0]), "r|", ms=8)
+    panels = [(gs[0, 1], [("z", "z (m)")], True), (gs[1, 1], [("pitch_deg", "pitch"), ("yaw_deg", "yaw")], False),
+              (gs[2, 0], [("act_vbs", "VBS"), ("act_lcg", "LCG")], False),
+              (gs[2, 1], [("cmd_rpm1", "rpm1 pub"), ("cmd_rpm2", "rpm2 pub")], False),
+              (gs[3, 0], [("act_stern", "stern"), ("act_rudder", "rudder")], False),
+              (gs[3, 1], [("u", "u")], False)]
+    for g, series, inv in panels:
+        ax = fig.add_subplot(g)
+        for k, lab in series:
+            ax.plot(t, P[:, c[k]], lw=0.9, label=lab)
+        if inv:
+            ax.invert_yaxis()
+        shade(ax)
+        ax.legend(fontsize=7, frameon=False)
+        ax.set_xlabel("t (s)")
+    fig.suptitle(f"{summary['name']}: completed={summary['completed']}, t={summary['time_s']} s, "
+                 f"fails={summary['solver_fails']}, emergency {summary['emergency_s']} s (grey: hold between segments)")
+    fig.savefig(fname, dpi=85)
+    plt.close(fig)
+
+
 # ---------------------------------------------------------------- batch
 
 def _run_safe(spec):
@@ -801,7 +1028,36 @@ def area_table(summaries):
     return "\n".join(lines)
 
 
+MISSION_COLS = ["name", "plant", "completed", "time_s", "segments_done", "depth_range_m", "pitch_range_deg",
+                "min_clear_walls_m", "solver_fails", "emergency_s", "hold_s", "solve_time_p95_ms"]
+
+
+def mission_table(summaries):
+    """One row per mission, then one per segment."""
+    lines = ["| " + " | ".join(MISSION_COLS) + " |", "|" + "---|" * len(MISSION_COLS)]
+    seg_lines = ["| mission | seg | type | done | time (s) | cross-track max/rms (m) | end dist (m) | end angle (deg) "
+                 "| turned (deg) | swept r (m) | clear area (m) | clear walls (m) | depth (m) | pitch (deg) | fails | emergency (s) |",
+                 "|" + "---|" * 16]
+    for s in summaries:
+        if "error" in s:
+            lines.append(f"| {s['name']} | ERROR: {s['error']} |")
+            continue
+        lines.append("| " + " | ".join(str(s.get(k)) for k in MISSION_COLS) + " |")
+        for g in s["segments"]:
+            g = dict(g)
+            ct = f"{g.get('cross_track_max_m', '')}/{g.get('cross_track_rms_m', '')}" if g["type"] == "path" else ""
+            seg_lines.append(f"| {s['name']} | {g['index']} | {g['type']} | {g.get('done', False)} | {g.get('time_s', '')} | {ct} "
+                             f"| {g.get('end_dist_m', '')} | {g.get('end_angle_deg', '')} | {g.get('turned_deg', '')} "
+                             f"| {g.get('swept_radius_m', '')} | {g.get('min_clear_area_m', '')} | {g.get('min_clear_walls_m', '')} "
+                             f"| {g.get('depth_range_m', '')} | {g.get('pitch_range_deg', '')} | {g.get('fail_frac', '')} | {g.get('emergency_s', '')} |")
+    return "\n".join(lines + [""] + seg_lines)
+
+
 def table(summaries):
+    miss = [x for x in summaries if x.get("mode") == "mission"]
+    if miss:
+        rest = [x for x in summaries if x.get("mode") != "mission"]
+        return mission_table(miss) + ("\n\n" + table(rest) if rest else "")
     lines = ["| " + " | ".join(SUMMARY_COLS + ["at limit (vbs/lcg/stern/rudder/rpm1/rpm2)"]) + " |",
              "|" + "---|" * (len(SUMMARY_COLS) + 1)]
     area = [x for x in summaries if x.get("mode") == "area_turn"]
@@ -820,6 +1076,7 @@ def table(summaries):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--path", default="360", help=f"{', '.join(PATHS)} or a CSV file (x,y,z,q0..q3,...)")
+    ap.add_argument("--mission", default=None, help="mission file (control/mission.py); runs the mission")
     ap.add_argument("--mode", default=None, help="path (default) | area_turn (or a config file with mode:)")
     ap.add_argument("--name", default=None)
     ap.add_argument("--config", default=None, help="MPCC config file merged over the default")
@@ -879,7 +1136,7 @@ def main(argv=None):
                 model_set=a.model_set, plant_set=a.plant_set, plant=a.plant,
                 fail_windows=parse_windows(a.fail),
                 start=a.start, pre_trigger_s=a.pre_trigger_s, pre_trigger_state=a.pre_trigger_state,
-                timeout=a.timeout, interp=a.interp, platform=a.platform, out=a.out, deadband_rpm=a.deadband, post_s=a.post_s,
+                timeout=a.timeout, interp=a.interp, platform=a.platform, out=a.out, deadband_rpm=a.deadband, post_s=a.post_s, mission=a.mission,
                 plot=not a.no_plot)
     s = run(spec)
     print(table([s]))
