@@ -174,8 +174,8 @@ class AreaTurnController(ControllerBase):
             self._measure(x13)
         x_current = self.get_state_array(x13, vbs, lcg)
         if np.any(np.isnan(x_current)):
-            self.record_published(self.neutral)
-            return StepResult(command=dict(self.neutral), neutral=True, x_current=x_current,
+            self.record_published(self.emergency)
+            return StepResult(command=dict(self.emergency), emergency=True, x_current=x_current,
                               ctrl_state=self.ctrl_state)
         self._set_params_and_yref()
 
@@ -188,15 +188,15 @@ class AreaTurnController(ControllerBase):
         status, ok = self.solve_with_failure_handling(x_current, set_x0)
         te = self.now()
         command, sol = self.command_from_solution(x_current)
-        neutral = (not ok) or command is None
-        published = dict(self.neutral) if neutral else command
+        emergency = (not ok) or command is None
+        published = dict(self.emergency) if emergency else command
         row = None
         if trace_time is not None:
             t_rel, now = trace_time()
             row = self.trace_row(t_rel, now, x_current, sol, status, te - ts, vbs, lcg) \
-                + self.common_trace(x_current, published, neutral, vbs, lcg)
+                + self.common_trace(x_current, published, emergency, vbs, lcg)
         self.record_published(published)
-        if not neutral and sol is not None:
+        if not emergency and sol is not None:
             self.v_theta = float(sol[self.nmpc.IDX_VTHETA])
 
         c = self.cfg["completion"]
@@ -207,11 +207,11 @@ class AreaTurnController(ControllerBase):
         completed = self._debounce >= int(c["debounce"])
         if completed:
             self._loginfo_once("Area turn complete — signalling COMPLETED")
-        info = (f"\nAREA TURN: status {status} ({self.ctrl_state}{', NEUTRAL' if neutral else ''}), "
+        info = (f"\nAREA TURN: status {status} ({self.ctrl_state}{', EMERGENCY' if emergency else ''}), "
                 f"turned {math.degrees(self.turned):.1f}/{math.degrees(self.total):.0f} deg, "
                 f"v_theta {math.degrees(self.v_theta):.2f} deg/s, solve {te - ts:.3f} s, "
                 f"loop {self.now() - t0:.3f} s\n")
-        return StepResult(command=published, status=status, neutral=neutral, mpc_solution=sol,
+        return StepResult(command=published, status=status, emergency=emergency, mpc_solution=sol,
                           x_current=x_current, completed=completed, traj_idx=int(completed),
                           solve_time=te - ts, info=info, trace_row=row, ctrl_state=self.ctrl_state)
 

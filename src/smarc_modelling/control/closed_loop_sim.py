@@ -65,6 +65,13 @@ TANK_WALLS = {"x": [0.0, 9.0], "y": [-2.5, 2.5], "z": [0.0, 3.0]}
 DEFAULT_START = [1.24, 0.0, 0.36, 0.0]  # x, y, z, yaw_deg
 # Area-turn default start: mid-tank at 1.5 m, heading along the tank.
 AREA_START = [4.5, 0.0, 1.5, 0.0]
+# Unity start (run_unity_mpcc.sh): after the reset the vehicle is at trim
+# (VBS/LCG ~50); from "Dive Controller created" to the first controller tick
+# the ROS wrapper publishes its idle state for ~8.5 s (8.6 s in the handoff-05
+# area runs, 8.6-8.9 s in the straight dives). Until handoff 06 that idle
+# state was VBS 0 (the vehicle rose 0.4 m, to the surface from the spawn);
+# now it is the neutral state. pre_trigger_s = 0 gives the old Python start.
+PRE_TRIGGER_S = 8.5
 ACT_KEYS = ["vbs", "lcg", "stern", "rudder", "rpm1", "rpm2"]
 
 
@@ -181,6 +188,23 @@ def make_plant(spec):
                  dt=dt, laws=spec.get("plant_laws"))
 
 
+def pre_trigger(plant, cfg, spec):
+    """Advance the plant through the wait before the trigger with the idle
+    command, as in Unity. spec: pre_trigger_s (default PRE_TRIGGER_S),
+    pre_trigger_state ("neutral", default, or "emergency": the pre-handoff-06
+    wrapper). Returns a dict for the summary."""
+    dur = float(spec.get("pre_trigger_s", PRE_TRIGGER_S))
+    state = spec.get("pre_trigger_state", "neutral")
+    if state not in ("neutral", "emergency"):
+        raise ValueError(f"pre_trigger_state {state!r}: neutral | emergency")
+    cmd = dict(cfg["neutral"] if state == "neutral" else cfg["failure"]["emergency"])
+    z0 = float(plant.x[2])
+    if dur > 0:
+        plant.advance(cmd, dur)
+    return dict(pre_trigger_s=dur, pre_trigger_state=state, pre_trigger_dz=round(float(plant.x[2]) - z0, 3),
+                act_at_trigger={k: round(float(plant.act[k]), 2) for k in ("vbs", "lcg")})
+
+
 def parse_windows(text):
     """'10:13,20:20.5' -> [(10, 13), (20, 20.5)] (sim seconds)."""
     out = []
@@ -239,6 +263,7 @@ def run(spec):
     plant = make_plant(spec)
     sx, sy, sz, syaw = spec.get("start") or DEFAULT_START
     plant.reset(sx, sy, sz, syaw)
+    start_info = pre_trigger(plant, cfg, spec)
 
     trace_f = open(os.path.join(out, "trace.csv"), "w", newline="")
     tw = csv.writer(trace_f)
@@ -256,7 +281,7 @@ def run(spec):
             tw.writerow(res.trace_row)
         roll, pitch, yaw = euler_deg(x13[3:7])
         plant_rows.append([t] + list(x13) + [roll, pitch, yaw] + [plant.act[k] for k in ACT_KEYS]
-                          + [float(cmd[k]) for k in ACT_KEYS] + [ctrl.theta, res.status, int(res.neutral)])
+                          + [float(cmd[k]) for k in ACT_KEYS] + [ctrl.theta, res.status, int(res.emergency)])
         if res.completed:
             completed = True
             break
@@ -268,7 +293,7 @@ def run(spec):
     P = np.array(plant_rows)
     cols = (["t", "x", "y", "z", "qw", "qx", "qy", "qz", "u", "v", "w", "p", "q", "r",
              "roll_deg", "pitch_deg", "yaw_deg"] + [f"act_{k}" for k in ACT_KEYS]
-            + [f"cmd_{k}" for k in ACT_KEYS] + ["theta", "status", "neutral"])
+            + [f"cmd_{k}" for k in ACT_KEYS] + ["theta", "status", "emergency"])
     with open(os.path.join(out, "plant.csv"), "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(cols)
@@ -280,7 +305,7 @@ def run(spec):
                    model_set=spec.get("model_set") or "default", plant_set=spec.get("plant_set") or "default",
                    plant=spec.get("plant", "physical"), config=spec.get("config"),
                    fail_windows=[list(w) for w in fail_windows], warnings=len(logs),
-                   wall_time_s=round(t_run, 1), setup_time_s=round(t_setup, 1), out=out)
+                   wall_time_s=round(t_run, 1), setup_time_s=round(t_setup, 1), out=out, **start_info)
     with open(os.path.join(out, "summary.json"), "w") as f:
         json.dump(summary, f, indent=1)
     if spec.get("plot", True):
@@ -314,6 +339,7 @@ def run_area(spec, cfg):
     if spec.get("settle_actuators", True):
         # Start from trim: VBS and LCG at the neutral holds, not at a step.
         plant.act.update(vbs=50.0, lcg=50.0)
+    start_info = pre_trigger(plant, cfg, spec)
     rows, statuses, solve_times, completed, t = [], [], [], False, 0.0
     trace_f = open(os.path.join(out, "trace.csv"), "w", newline="")
     tw = csv.writer(trace_f)
@@ -329,7 +355,7 @@ def run_area(spec, cfg):
             tw.writerow(res.trace_row)
         roll, pitch, yaw = euler_deg(x13[3:7])
         rows.append([t] + list(x13) + [roll, pitch, yaw] + [plant.act[k] for k in ACT_KEYS]
-                    + [float(cmd[k]) for k in ACT_KEYS] + [math.degrees(ctrl.turned), res.status, int(res.neutral)])
+                    + [float(cmd[k]) for k in ACT_KEYS] + [math.degrees(ctrl.turned), res.status, int(res.emergency)])
         if res.completed:
             completed = True
             break
@@ -339,7 +365,7 @@ def run_area(spec, cfg):
     t_run = time.time() - t_loop0
     cols = (["t", "x", "y", "z", "qw", "qx", "qy", "qz", "u", "v", "w", "p", "q", "r",
              "roll_deg", "pitch_deg", "yaw_deg"] + [f"act_{k}" for k in ACT_KEYS]
-            + [f"cmd_{k}" for k in ACT_KEYS] + ["turned_deg", "status", "neutral"])
+            + [f"cmd_{k}" for k in ACT_KEYS] + ["turned_deg", "status", "emergency"])
     P = np.array(rows)
     with open(os.path.join(out, "plant.csv"), "w", newline="") as f:
         w = csv.writer(f)
@@ -351,7 +377,7 @@ def run_area(spec, cfg):
                    config=spec.get("config"), overrides=list(spec.get("overrides") or []),
                    start=list(spec.get("start") or AREA_START), walls=walls,
                    fail_windows=[list(w) for w in fail_windows], warnings=len(logs),
-                   wall_time_s=round(t_run, 1), setup_time_s=round(t_setup, 1), out=out)
+                   wall_time_s=round(t_run, 1), setup_time_s=round(t_setup, 1), out=out, **start_info)
     with open(os.path.join(out, "warnings.txt"), "w") as f:
         f.writelines(f"{m}\n" for _, m in logs)
     with open(os.path.join(out, "summary.json"), "w") as f:
@@ -405,7 +431,7 @@ def summarize_area(P, cols, ctrl, completed, statuses, solve_times, rate, walls)
         thrust_reversals=reversals,
         frac_reverse=round(float(np.mean(P[:, c["u"]] < -0.02)), 3),
         solver_fail_frac=round(float(np.mean(st != 0)), 4),
-        neutral_frac=round(float(np.mean(P[:, c["neutral"]])), 4),
+        emergency_frac=round(float(np.mean(P[:, c["emergency"]])), 4),
         solve_time_p95_ms=round(1000 * float(np.percentile(stime, 95)), 1),
         solve_time_max_ms=round(1000 * float(stime.max()), 1),
         frac_solve_over_period=round(float(np.mean(stime > rate)), 4),
@@ -514,7 +540,7 @@ def summarize(P, cols, ctrl, completed, statuses, solve_times, step):
         mean_pitch_deg=round(float(pitch.mean()), 1),
         frac_reverse=round(float(np.mean(P[:, c["u"]] < -0.02)), 3),
         solver_fail_frac=round(float(np.mean(st != 0)), 4),
-        neutral_frac=round(float(np.mean(P[:, c["neutral"]])), 4),
+        emergency_frac=round(float(np.mean(P[:, c["emergency"]])), 4),
         solve_time_p95_ms=round(1000 * float(np.percentile(solve_times, 95)), 1),
         frac_solve_over_100ms=round(float(np.mean(np.array(solve_times) > 0.1)), 4),
         frac_at_limit=lim,
@@ -611,7 +637,7 @@ def prebuild(specs):
 
 SUMMARY_COLS = ["name", "completed", "time_s", "progress", "end_dist_m", "max_cross_track_joined_m", "frac_outside_tube",
                 "depth_range_m", "pitch_range_deg", "mean_pitch_deg", "lcg_mean", "frac_reverse",
-                "solver_fail_frac", "neutral_frac", "longest_stall_s", "wall_time_s"]
+                "solver_fail_frac", "emergency_frac", "longest_stall_s", "wall_time_s"]
 
 
 AREA_COLS = ["name", "plant", "area_radius_m", "completed", "time_to_complete_s", "turned_deg", "swept_radius_m",
@@ -660,6 +686,9 @@ def main(argv=None):
     ap.add_argument("--plant", default="physical", help="physical (SAM_casadi) | unity (unity_plant.py)")
     ap.add_argument("--fail", default="", help="force solver failures in sim-time windows, e.g. 10:13,20:20.5")
     ap.add_argument("--start", type=float, nargs=4, default=None, metavar=("X", "Y", "Z", "YAW_DEG"))
+    ap.add_argument("--pre-trigger-s", type=float, default=PRE_TRIGGER_S,
+                    help="s of idle command before the first tick, as in Unity (0 = old start)")
+    ap.add_argument("--pre-trigger-state", default="neutral", help="neutral | emergency (pre-handoff-06 wrapper)")
     ap.add_argument("--timeout", type=float, default=370.0, help="sim seconds")
     ap.add_argument("--interp", nargs=3, default=None, metavar=("X", "Y", "Z"))
     ap.add_argument("--platform", default=DEFAULT_PLATFORM, help="platform file (for the tank walls)")
@@ -700,7 +729,8 @@ def main(argv=None):
                 thrust_scale=a.thrust_scale, plant_params=a.plant_param, plant_dt=a.plant_dt,
                 model_set=a.model_set, plant_set=a.plant_set, plant=a.plant,
                 fail_windows=parse_windows(a.fail),
-                start=a.start, timeout=a.timeout, interp=a.interp, platform=a.platform, out=a.out,
+                start=a.start, pre_trigger_s=a.pre_trigger_s, pre_trigger_state=a.pre_trigger_state,
+                timeout=a.timeout, interp=a.interp, platform=a.platform, out=a.out,
                 plot=not a.no_plot)
     s = run(spec)
     print(table([s]))

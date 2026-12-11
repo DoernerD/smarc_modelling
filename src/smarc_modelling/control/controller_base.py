@@ -11,10 +11,16 @@ actuator, the command state x[13 + i] and, if the actuator's lag is modelled
 commands (thrust vector, RPM: no feedback). Without a lag, the command state
 is the position itself.
 
+Named actuator states (model convention). `neutral` (cfg.neutral, VBS 50):
+idle before the mission starts, the vehicle holds its depth; the controller
+never publishes it itself, the ROS wrapper sends it until the trigger.
+`emergency` (cfg.failure.emergency, VBS 0): on solver failure, the vehicle
+floats up.
+
 Failure and resume. A tick whose solve fails after the light and heavy
-recovery publishes cfg.failure.neutral. The controller is then RESUMING:
+recovery publishes the emergency state. The controller is then RESUMING:
 every tick it solves (re-seeded from the measured state after any failure),
-keeps publishing neutral, and returns to ACTIVE only after
+keeps publishing the emergency state, and returns to ACTIVE only after
 failure.resume_successes consecutive successful solves.
 """
 
@@ -40,7 +46,7 @@ ACTIVE, RESUMING = "ACTIVE", "RESUMING"
 
 # Trace columns written by both modes, after each mode's own columns.
 COMMON_TRACE_COLS = (
-    ["mode", "ctrl_state", "neutral", "resume_count", "fail_count"]
+    ["mode", "ctrl_state", "emergency", "resume_count", "fail_count"]
     + [f"pub_{k}" for k in ACT_KEYS]                  # published command, model convention
     + ["vbs_fb", "lcg_fb"]                            # actuator feedback, model convention
     + [f"x0_{k}" for k in ACT_KEYS]                   # solver's command state at stage 0
@@ -79,8 +85,10 @@ class ControllerBase:
         tv = np.deg2rad(float(b["thrust_vector_deg"]))
         self.act_limits = {"vbs": tuple(b["vbs"]), "lcg": tuple(b["lcg"]), "stern": (-tv, tv),
                            "rudder": (-tv, tv), "rpm1": tuple(b["rpm"]), "rpm2": tuple(b["rpm"])}
-        self.neutral = self.clip_command(dict(cfg["failure"]["neutral"]))
-        # Last published command and the actuator position estimates (no feedback).
+        self.neutral = self.clip_command(dict(cfg["neutral"]))
+        self.emergency = self.clip_command(dict(cfg["failure"]["emergency"]))
+        # Last published command and the actuator position estimates (no
+        # feedback). Before the first tick the vehicle is idle in neutral.
         self.cmd_pub = dict(self.neutral)
         self.pos_hat = {k: self.neutral[k] for k in ACT_KEYS}
         self._have_cmd = False
@@ -218,7 +226,7 @@ class ControllerBase:
                         self._loginfo(f"Heavy recovery after {attempt + 1} re-solves")
                         break
                 # A reseeded solve is the first RTI iterate from a cold guess:
-                # it does not hand control back. Neutral on this tick; resume
+                # it does not hand control back. Emergency on this tick; resume
                 # after resume_successes consecutive good solves (this one
                 # counts as the first).
                 self.fail_count += 1
@@ -231,7 +239,7 @@ class ControllerBase:
             self.ctrl_state = RESUMING
             self.resume_count = 0
             self._need_reseed = True
-            self._logwarn("Recovery failed — publishing neutral until the solver recovers")
+            self._logwarn("Recovery failed — publishing the emergency state until the solver recovers")
             return status, False
         return status, True
 
@@ -252,7 +260,7 @@ class ControllerBase:
 
     # ---- trace -------------------------------------------------------------------
 
-    def common_trace(self, x_current, published, neutral, vbs_fb, lcg_fb):
+    def common_trace(self, x_current, published, emergency, vbs_fb, lcg_fb):
         f = self.nmpc.forward_axis(x_current)
         L = self.nmpc.limits["hull_half_length"]
         nose = [x_current[i] + L * f[i] for i in range(3)]
@@ -265,7 +273,7 @@ class ControllerBase:
             clear = float("nan")
         pos = getattr(self, "_x0_pos", {k: float("nan") for k in ACT_KEYS})
         pub = published or {k: float("nan") for k in ACT_KEYS}
-        return ([self.cfg.get("mode", "path"), self.ctrl_state, int(bool(neutral)), self.resume_count,
+        return ([self.cfg.get("mode", "path"), self.ctrl_state, int(bool(emergency)), self.resume_count,
                  self.fail_count]
                 + [f"{pub[k]:.4f}" for k in ACT_KEYS]
                 + [f"{vbs_fb:.3f}", f"{lcg_fb:.3f}"]

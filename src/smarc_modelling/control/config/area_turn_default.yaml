@@ -134,7 +134,11 @@ recovery:
   light_solves: 3
   heavy_solves: 5
 
+# Named actuator states (model convention), as in mpcc_default.yaml: neutral =
+# idle before the trigger (holds depth), emergency = on solver failure (floats up).
+neutral: {vbs: 50.0, lcg: 50.0, stern: 0.0, rudder: 0.0, rpm1: 0.0, rpm2: 0.0}
+
 failure:
-  neutral: {vbs: 0.0, lcg: 50.0, stern: 0.0, rudder: 0.0, rpm1: 0.0, rpm2: 0.0}
+  emergency: {vbs: 0.0, lcg: 50.0, stern: 0.0, rudder: 0.0, rpm1: 0.0, rpm2: 0.0}
   resume_successes: 3
   resume_solves_per_tick: 2

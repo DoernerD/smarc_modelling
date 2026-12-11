@@ -188,11 +188,19 @@ recovery:                             # on solver failure
   light_solves: 3                     # extra SQP iterations on the current iterate
   heavy_solves: 5                     # after a reset and re-seed at the current state
 
-# Failure handling (shared by both modes). A tick whose solve still fails after
-# recovery publishes `neutral`. The controller then re-seeds the solver from
-# the measured state on every tick, keeps publishing neutral, and hands control
-# back only after `resume_successes` consecutive successful solves.
+# Two named actuator states (model convention), shared by both modes:
+#   neutral    idle before the mission starts: the vehicle holds its depth.
+#              The ROS wrapper sends it until the trigger; the platform file's
+#              neutral_actuators (the vehicle's trim) override VBS and LCG.
+#   emergency  on solver failure: VBS 0, the vehicle floats up. Deliberate: on
+#              the real vehicle it guarantees recovery after any failure.
+neutral: {vbs: 50.0, lcg: 50.0, stern: 0.0, rudder: 0.0, rpm1: 0.0, rpm2: 0.0}
+
+# Failure handling. A tick whose solve still fails after recovery publishes
+# `emergency`. The controller then re-seeds the solver from the measured state
+# on every tick, keeps publishing the emergency state, and hands control back
+# only after `resume_successes` consecutive successful solves.
 failure:
-  neutral: {vbs: 0.0, lcg: 50.0, stern: 0.0, rudder: 0.0, rpm1: 0.0, rpm2: 0.0}   # model convention; VBS 0 floats up
+  emergency: {vbs: 0.0, lcg: 50.0, stern: 0.0, rudder: 0.0, rpm1: 0.0, rpm2: 0.0}   # VBS 0 floats up
   resume_successes: 3
   resume_solves_per_tick: 2           # solves per tick while resuming (keeps the tick short)

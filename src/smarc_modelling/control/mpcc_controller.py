@@ -15,7 +15,7 @@ caller.
     ctrl.set_path(waypoints)                 # (N, >=3) x, y, z [, qw, qx, qy, qz, ...]
     out = ctrl.step(x13, vbs_fb, lcg_fb)     # x13 = [x y z qw qx qy qz u v w p q r]
     out.command                              # what to publish (model convention, clipped);
-                                             # cfg.failure.neutral on a failed tick
+                                             # cfg.failure.emergency on a failed tick
 """
 
 from dataclasses import dataclass, field
@@ -64,9 +64,9 @@ TRACE_HEADER = [
 
 @dataclass
 class StepResult:
-    command: Optional[dict]          # what to publish, model convention, clipped (neutral on failure)
+    command: Optional[dict]          # what to publish, model convention, clipped (emergency on failure)
     status: int = -1                 # acados status of the tick's last solve (-1: no solve)
-    neutral: bool = False            # True: command is cfg.failure.neutral
+    emergency: bool = False          # True: command is cfg.failure.emergency (VBS 0)
     mpc_solution: Optional[np.ndarray] = None  # integrator next state
     x_current: Optional[np.ndarray] = None
     completed: bool = False
@@ -229,9 +229,9 @@ class MPCCController(ControllerBase):
 
         if np.any(np.isnan(x_current)):
             nan_idx = np.where(np.isnan(x_current))[0]
-            self._logwarn(f"NaN in x_current at indices {nan_idx} — publishing neutral")
-            self.record_published(self.neutral)
-            return StepResult(command=dict(self.neutral), neutral=True, x_current=x_current,
+            self._logwarn(f"NaN in x_current at indices {nan_idx} — publishing the emergency state")
+            self.record_published(self.emergency)
+            return StepResult(command=dict(self.emergency), emergency=True, x_current=x_current,
                               ctrl_state=self.ctrl_state)
 
         self._apply_locks(x_current)
@@ -256,25 +256,25 @@ class MPCCController(ControllerBase):
         end_time = self.now()
 
         command, mpc_solution = self.command_from_solution(x_current)
-        neutral = (not ok) or command is None
-        published = dict(self.neutral) if neutral else command
+        emergency = (not ok) or command is None
+        published = dict(self.emergency) if emergency else command
         simX = self.pred_mpc[0]
 
         dbg = None
-        if debug and not neutral:
+        if debug and not emergency:
             dbg = self.debug_text(x_current, mpc_solution=mpc_solution, solver_status=status)
         row = None
         if trace_time is not None:
             t_rel, now = trace_time()
             row = self.trace_row(t_rel, now, x_current, mpc_solution, status, end_time - start_time,
-                                 vbs, lcg) + self.common_trace(x_current, published, neutral, vbs, lcg)
+                                 vbs, lcg) + self.common_trace(x_current, published, emergency, vbs, lcg)
 
         self.record_published(published)
         self.delta_v_theta = self.simU[6]
 
         # Progress update (published solves only).
         start_theta_time = self.now()
-        if not neutral and self.ref_is_traj and self.theta_total > 0:
+        if not emergency and self.ref_is_traj and self.theta_total > 0:
             p_now = x_current[:3]
             pj = cfg["progress"]["projection"]
             search_window = max(pj["window_min"], self.v_theta * self._dt * pj["window_ticks"])
@@ -323,7 +323,7 @@ class MPCCController(ControllerBase):
         t_loop = self.now() - t_loop_start
         sol = mpc_solution if mpc_solution is not None else np.full(self.nx, np.nan)
         s = "\nNMPC INFO\n"
-        s += f"NMPC solver status: {status} ({self.ctrl_state}{', NEUTRAL published' if neutral else ''})\n"
+        s += f"NMPC solver status: {status} ({self.ctrl_state}{', EMERGENCY published' if emergency else ''})\n"
         s += f"MPC solve time: {end_time - start_time:.3f} s, \n"
         s += f"Ref loop time: {end_ref_time - start_ref_time:.3f} s\n"
         s += f"Theta loop time: {end_theta_time - start_theta_time:.3f} s\n"
@@ -343,7 +343,7 @@ class MPCCController(ControllerBase):
               f"(feedback vbs={vbs:.1f}, lcg={lcg:.1f})\n")
 
         return StepResult(
-            command=published, status=status, neutral=neutral, mpc_solution=mpc_solution,
+            command=published, status=status, emergency=emergency, mpc_solution=mpc_solution,
             x_current=x_current, completed=completed, traj_idx=int(traj_idx),
             solve_time=end_time - start_time, info=s,
             timings=dict(ref=end_ref_time - start_ref_time, theta=end_theta_time - start_theta_time,
