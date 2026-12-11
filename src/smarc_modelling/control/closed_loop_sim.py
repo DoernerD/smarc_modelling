@@ -77,15 +77,21 @@ ACT_KEYS = ["vbs", "lcg", "stern", "rudder", "rpm1", "rpm2"]
 
 # ---------------------------------------------------------------- plant
 
-def make_plant_params(thrust_scale=1.0, param_overrides=(), param_set=None):
+DAMPING_KEYS = ["Xu", "Yv", "Zw", "Kp", "Mq", "Nr", "Xuu", "Yvv", "Zww", "Kpp", "Mqq", "Nrr"]
+
+
+def make_plant_params(thrust_scale=1.0, param_overrides=(), param_set=None, damping_scale=1.0):
     """SAMParams for the plant: the parameter set `param_set` (default | sim |
     file, see sam_params.load_params), then thrust_scale multiplies propeller
-    thrust and torque (divides fwd_prop_scaling and rev_prop_scaling), then
-    param_overrides, "group.name=value" strings (e.g. identified.Xuu=60)."""
+    thrust and torque (divides fwd_prop_scaling and rev_prop_scaling),
+    damping_scale multiplies every linear and quadratic damping coefficient,
+    then param_overrides, "group.name=value" strings (e.g. identified.Xuu=60)."""
     from smarc_modelling.vehicles.sam_params import load_params
     p = load_params(param_set)
     p.identified.fwd_prop_scaling = p.identified.fwd_prop_scaling / thrust_scale
     p.identified.rev_prop_scaling = p.identified.rev_prop_scaling / thrust_scale
+    for k in DAMPING_KEYS:
+        setattr(p.identified, k, float(getattr(p.identified, k)) * damping_scale)
     for item in param_overrides:
         key, val = item.split("=", 1)
         group, name = key.split(".")
@@ -184,7 +190,7 @@ def make_plant(spec):
     if kind != "physical":
         raise ValueError(f"plant {kind!r}: physical | unity")
     return Plant(make_plant_params(float(spec.get("thrust_scale", 1.0)), spec.get("plant_params") or [],
-                                   spec.get("plant_set")),
+                                   spec.get("plant_set"), float(spec.get("damping_scale", 1.0))),
                  dt=dt, laws=spec.get("plant_laws"))
 
 
@@ -382,6 +388,8 @@ def run_area(spec, cfg):
         w.writerows(P.tolist())
     summary = summarize_area(P, cols, ctrl, completed, statuses, solve_times, rate, walls)
     summary.update(name=name, mode="area_turn", plant=spec.get("plant", "physical"),
+                   thrust_scale=float(spec.get("thrust_scale", 1.0)), damping_scale=float(spec.get("damping_scale", 1.0)),
+                   unity_options=spec.get("unity_options") or {},
                    model_set=spec.get("model_set") or "default", plant_set=spec.get("plant_set") or "default",
                    config=spec.get("config"), overrides=list(spec.get("overrides") or []),
                    start=list(spec.get("start") or AREA_START), walls=walls,
