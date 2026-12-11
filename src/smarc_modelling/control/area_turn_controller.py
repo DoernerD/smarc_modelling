@@ -15,6 +15,8 @@ with path following (controller_base, mpcc_controller.TRACE_HEADER).
 """
 
 import math
+import threading
+import time
 
 import numpy as np
 
@@ -22,6 +24,85 @@ from smarc_modelling.control.control import AreaTurnNMPC
 from smarc_modelling.control.controller_base import ACTIVE, ControllerBase
 from smarc_modelling.control.mpcc_config import load_config
 from smarc_modelling.control.mpcc_controller import TRACE_HEADER, StepResult
+
+
+class ShiftedPlanWorker:
+    """Runs the stall watchdog's extra solves on a second solver instance in
+    a background thread, so the control tick never waits for them (handoff
+    07; before, they ran inside the tick and took 120-180 ms against a 100 ms
+    period). One job at a time: submit() refuses while busy. A result is
+    taken by the controller on a later tick."""
+
+    def __init__(self, solver, N):
+        self.S, self.N = solver, N
+        self._lock = threading.Lock()
+        self._done = threading.Event()
+        self._job = None
+        self._result = None
+        self._wake = threading.Event()
+        self.busy = False
+        self.jobs = 0
+        self.wall = []                     # wall time per job (s)
+        threading.Thread(target=self._loop, daemon=True, name="stall-watchdog").start()
+
+    def submit(self, job):
+        with self._lock:
+            if self.busy:
+                return False
+            self.busy = True
+            self._done.clear()
+            self._job = job
+        self._wake.set()
+        return True
+
+    def take(self, wait=False):
+        """The finished result (or None); wait=True blocks until a running job ends."""
+        if wait and self.busy:
+            self._done.wait()
+        with self._lock:
+            r, self._result = self._result, None
+        return r
+
+    def _loop(self):
+        while True:
+            self._wake.wait()
+            self._wake.clear()
+            job = self._job
+            t0 = time.perf_counter()
+            try:
+                res = self._solve(job)
+            except Exception as exc:          # never take the controller down
+                res = dict(job, status=-2, cost=float("inf"), error=str(exc))
+            self.wall.append(time.perf_counter() - t0)
+            with self._lock:
+                self._result = res
+                self.busy = False
+                self.jobs += 1
+            self._done.set()
+
+    def _solve(self, job):
+        S, N = self.S, self.N
+        p, x0 = job["p"], job["x0"]
+        for k in range(N):
+            S.set(k, "p", p)
+            S.cost_set(k, "yref", job["yref"][k])
+        S.set(N, "p", p)
+        S.cost_set(N, "yref", job["yref"][N])
+        S.set(0, "lbx", x0)
+        S.set(0, "ubx", x0)
+        for k in range(N + 1):
+            S.set(k, "x", job["X0"][k])
+        for k in range(N):
+            S.set(k, "u", job["U0"][k])
+        S.set(0, "x", x0)
+        status = -1
+        for _ in range(job["solves"]):
+            status = S.solve()
+        ok = status == 0
+        return dict(tick=job["tick"], gen=job["gen"], shift=job["shift"], cost_a=job["cost_a"], status=status,
+                    cost=float(S.get_cost()) if ok else float("inf"),
+                    X=[S.get(k, "x") for k in range(N + 1)] if ok else None,
+                    U=[S.get(k, "u") for k in range(N)] if ok else None)
 
 
 def yaw_of(q):
@@ -53,6 +134,16 @@ class AreaTurnController(ControllerBase):
         self._debounce = 0
         self._theta_hist = []        # (tick, theta) for the stall watchdog
         self.stall_switches = 0
+        self.stall_jobs = 0
+        # Stall watchdog off the control tick: a second solver in a thread.
+        # watchdog_blocking (set by the Python sim): take a job's result on the
+        # next tick, waiting for it if needed, so runs are reproducible; the
+        # ROS node takes it on the first tick after it is ready.
+        self.watchdog_blocking = False
+        self._wd = None
+        if (cfg.get("stall") or {}).get("enabled", False):
+            self._wd = ShiftedPlanWorker(self.nmpc.load_solver_copy(), self.N_horizon)
+        self._gen = 0                # bumped on every re-seed: a pending watchdog result is then stale
         self.tv_map = lambda stern, rudder: (stern, rudder)
         self.ref = np.zeros((self.N_horizon, self.nx + self.nu))   # wrapper compatibility
 
@@ -91,18 +182,26 @@ class AreaTurnController(ControllerBase):
             th = min(th + tgt * self.mpc_rate, self.total)
         return targets
 
-    def _set_params_and_yref(self):
-        p = self._params()
+    def _yrefs(self):
         targets = self._targets()
+        out = []
         for k in range(self.N_horizon):
-            self.ocp_solver.set(k, "p", p)
             y = np.zeros(self.nmpc.n_stage_cost)
             y[1] = targets[k]
-            self.ocp_solver.cost_set(k, "yref", y)
-        self.ocp_solver.set(self.N_horizon, "p", p)
+            out.append(y)
         ye = np.zeros(self.nmpc.n_terminal_cost)
         ye[1] = targets[-1]
-        self.ocp_solver.cost_set(self.N_horizon, "yref", ye)
+        return out + [ye]
+
+    def _set_params_and_yref(self):
+        p = self._params()
+        yrefs = self._yrefs()
+        self._cur_p, self._cur_yref = p, yrefs
+        for k in range(self.N_horizon):
+            self.ocp_solver.set(k, "p", p)
+            self.ocp_solver.cost_set(k, "yref", yrefs[k])
+        self.ocp_solver.set(self.N_horizon, "p", p)
+        self.ocp_solver.cost_set(self.N_horizon, "yref", yrefs[self.N_horizon])
 
     def get_state_array(self, x13, vbs, lcg):
         x = np.zeros(self.nx)
@@ -125,6 +224,7 @@ class AreaTurnController(ControllerBase):
             self.ocp_solver.set(k, "u", np.zeros(self.nu))
 
     def reseed(self, x_current):
+        self._gen += 1
         try:
             self.ocp_solver.reset()
         except Exception:
@@ -168,7 +268,8 @@ class AreaTurnController(ControllerBase):
         """Path mode compatibility: ignored."""
 
     def step(self, x13, vbs, lcg, trace_time=None, debug=False):
-        t0 = self.now()
+        t0 = self._tick_t0 = self.now()
+        self._wd_event = 0
         self.tick += 1
         x13 = np.asarray(x13, float)
         if not self._initialized:
@@ -187,13 +288,15 @@ class AreaTurnController(ControllerBase):
             self.ocp_solver.set(0, "ubx", x_current)
         set_x0()
         self.rpm_kick(needed=abs(self.turned - self.total) > math.radians(self.cfg["completion"]["heading_tol_deg"]))
+        self._wd_event = self._take_shifted()
         ts = self.now()
         X_prev = [self.ocp_solver.get(k, "x") for k in range(self.N_horizon + 1)]
         U_prev = [self.ocp_solver.get(k, "u") for k in range(self.N_horizon)]
         status, ok = self.solve_with_failure_handling(x_current, set_x0)
-        if ok and status == 0 and self._stalled():
-            self._try_shifted(X_prev, U_prev, x_current)
         te = self.now()
+        if ok and status == 0 and self._stalled():
+            if self._submit_shifted(X_prev, U_prev, x_current):
+                self._wd_event = 1
         command, sol = self.command_from_solution(x_current)
         emergency = (not ok) or command is None
         published = dict(self.emergency) if emergency else self.publishable(command)
@@ -243,53 +346,58 @@ class AreaTurnController(ControllerBase):
             return False
         return abs(self.theta - self._theta_hist[0][1]) < math.radians(float(sc["min_progress_deg"]))
 
-    def _try_shifted(self, X_prev, U_prev, x_current):
-        """Offer the solver the previous plan advanced by a number of stages
-        (the next entry of shift_stages, cycling, so a check costs `solves`
-        extra solves) as another warm start, and keep it if it converges to a
-        lower cost than the normal solve. The
-        stall this addresses: a local optimum in which the plan's next
-        manoeuvre (typically a reversal) always starts a few stages ahead, so
-        the first control never changes; starting it now is cheaper (cost
-        ~1010 vs ~1074 at the handoff-06 R1.5 stall) but in another basin
-        that the warm-started RTI iteration does not reach."""
+    def _submit_shifted(self, X_prev, U_prev, x_current):
+        """Hand the watchdog worker this tick's problem with the previous plan
+        advanced by a number of stages (the next entry of shift_stages,
+        cycling) as the warm start; it solves `solves` times. The stall this
+        addresses: a local optimum in which the plan's next manoeuvre
+        (typically a reversal) always starts a few stages ahead, so the first
+        control never changes; starting it now is cheaper (cost ~1010 vs ~1074
+        at the handoff-06 R1.5 stall) but in another basin that the
+        warm-started RTI iteration does not reach. Returns False if the
+        worker is still busy."""
+        if self._wd is None or self._wd.busy:
+            return False
         sc = self.cfg["stall"]
-        S, N = self.ocp_solver, self.N_horizon
-        cost_a = S.get_cost()
-        Xa = [S.get(k, "x") for k in range(N + 1)]
-        Ua = [S.get(k, "u") for k in range(N)]
+        N = self.N_horizon
         shifts = sc["shift_stages"]
-        shifts = [int(s) for s in (shifts if isinstance(shifts, (list, tuple)) else [shifts])]
-        best = (cost_a, None, None)
+        shifts = [int(v) for v in (shifts if isinstance(shifts, (list, tuple)) else [shifts])]
         self._shift_i = getattr(self, "_shift_i", -1) + 1
-        for sh in [shifts[self._shift_i % len(shifts)]]:
-            for k in range(N + 1):
-                S.set(k, "x", X_prev[min(k + sh, N)])
-            for k in range(N):
-                S.set(k, "u", U_prev[min(k + sh, N - 1)])
-            S.set(0, "x", x_current)
-            status = -1
-            for _ in range(int(sc["solves"])):
-                status = S.solve()
-            if status == 0 and S.get_cost() < best[0]:
-                best = (S.get_cost(), [S.get(k, "x") for k in range(N + 1)], [S.get(k, "u") for k in range(N)])
-        cost_b = best[0]
-        if best[1] is not None:
-            Xa, Ua = best[1], best[2]
-            for k in range(N + 1):
-                S.set(k, "x", Xa[k])
-            for k in range(N):
-                S.set(k, "u", Ua[k])
-            self.stall_switches += 1
-            self._loginfo(f"Stall watchdog: turn advanced < {sc['min_progress_deg']} deg in "
-                          f"{sc['window_s']} s; shifted plan cost {cost_b:.1f} < {cost_a:.1f}, switching")
-            self._theta_hist.clear()
+        sh = shifts[self._shift_i % len(shifts)]
+        job = dict(tick=self.tick, gen=self._gen, shift=sh, cost_a=float(self.ocp_solver.get_cost()),
+                   solves=int(sc["solves"]), x0=np.array(x_current, float), p=np.array(self._cur_p, float),
+                   yref=[np.array(y) for y in self._cur_yref],
+                   X0=[np.array(X_prev[min(k + sh, N)]) for k in range(N + 1)],
+                   U0=[np.array(U_prev[min(k + sh, N - 1)]) for k in range(N)])
+        if self._wd.submit(job):
+            self.stall_jobs += 1
             return True
-        for k in range(N + 1):
-            S.set(k, "x", Xa[k])
-        for k in range(N):
-            S.set(k, "u", Ua[k])
         return False
+
+    def _take_shifted(self):
+        """Before this tick's solve: if the worker has finished and its plan
+        cost less than the normal solve of the same tick, make it the warm
+        start. Returns the trace's watchdog event (0 nothing, 2 switched,
+        3 not better or stale)."""
+        if self._wd is None:
+            return 0
+        r = self._wd.take(wait=self.watchdog_blocking)
+        if r is None:
+            return 0
+        if r["gen"] != self._gen or self.ctrl_state != ACTIVE or r["X"] is None or not r["cost"] < r["cost_a"]:
+            return 3
+        S, N = self.ocp_solver, self.N_horizon
+        for k in range(N + 1):
+            S.set(k, "x", r["X"][k])
+        for k in range(N):
+            S.set(k, "u", r["U"][k])
+        self.stall_switches += 1
+        self._theta_hist.clear()
+        sc = self.cfg["stall"]
+        self._loginfo(f"Stall watchdog: turn advanced < {sc['min_progress_deg']} deg in {sc['window_s']} s; "
+                      f"plan shifted by {r['shift']} (tick {r['tick']}) cost {r['cost']:.1f} < {r['cost_a']:.1f}, "
+                      f"switching at tick {self.tick}")
+        return 2
 
     def trace_row(self, t_rel, now, x, sol, status, solve_time, vbs_fb, lcg_fb):
         """The path-mode columns, filled where they mean something in this mode

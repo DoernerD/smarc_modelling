@@ -354,6 +354,7 @@ def run_area(spec, cfg):
     logs = []
     ctrl = AreaTurnController(cfg, walls=walls, limits=platform, rate=rate, model_params=spec.get("model_set"),
                               log=lambda lvl, msg: logs.append((lvl, msg)) if lvl == "warn" else None)
+    ctrl.watchdog_blocking = True    # reproducible: the watchdog's result is taken on the next tick
     t_setup = time.time() - t_wall0
     fail_windows = [tuple(w) for w in (spec.get("fail_windows") or [])]
     if fail_windows:
@@ -508,6 +509,10 @@ def summarize_area(P, cols, ctrl, completed, statuses, solve_times, rate, walls)
         frac_solve_over_period=round(float(np.mean(stime > rate)), 4),
         ocp=dict(horizon=int(ctrl.cfg["ocp"]["horizon"]), step=float(ctrl.cfg["ocp"]["step"])),
         stall_switches=int(getattr(ctrl, "stall_switches", 0)),
+        stall_jobs=int(getattr(ctrl, "stall_jobs", 0)),
+        watchdog_job_ms_p95=(round(1000 * float(np.percentile(ctrl._wd.wall, 95)), 1)
+                             if getattr(ctrl, "_wd", None) is not None and ctrl._wd.wall else None),
+        in_deadband=deadband_summary(P, c, rate),
         ticks=len(P),
     )
 

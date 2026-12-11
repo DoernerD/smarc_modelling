@@ -500,6 +500,16 @@ class NMPC:
         self.apply_runtime_settings(acados_ocp_solver)
         return acados_ocp_solver, acados_integrator
 
+    def load_solver_copy(self):
+        """A second, independent instance of the built OCP solver (same
+        generated code, own memory), with the run-time settings applied. For
+        work off the control tick (the area-turn stall watchdog)."""
+        save_dir = self.export_dir()
+        solver_json = os.path.join(save_dir, "acados_ocp_" + self.model.name + ".json")
+        solver = AcadosOcpSolver(self.ocp, json_file=solver_json, generate=False, build=False)
+        self.apply_runtime_settings(solver)
+        return solver
+
     def set_track_radius(self, solver, r_track, stages=None):
         """Change the track tube radius at run time (scalar, or one per stage)."""
         if stages is None:

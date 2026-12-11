@@ -183,7 +183,7 @@ class MPCCController(ControllerBase):
         trace_time: callable returning (t, wall_time) for the trace row; the
         row is built after the solve and before the progress update. None = no
         trace row. debug: also return the reference-vs-state text."""
-        t_loop_start = self.now()
+        t_loop_start = self._tick_t0 = self.now()
         self.tick += 1
         cfg = self.cfg
         x13 = np.asarray(x13, dtype=float)

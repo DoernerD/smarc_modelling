@@ -96,6 +96,14 @@ is a sequence of forward and reverse legs. Two kinds of stall were found.
    While progress is under 3 deg per 6.6 s, it re-solves from the previous
    plan advanced by 5/10/20 stages (one per check) and keeps that if the
    cost is lower.
+   Since handoff 07 these extra solves run on a second solver instance in a
+   background thread (ShiftedPlanWorker): the tick that detects the stall
+   hands the job over and does not wait; a later tick takes the result
+   before its own solve and uses it as the warm start if it cost less than
+   that tick's normal solve. In the sim the result is taken at the next tick
+   (deterministic). Applying it in the tick that found it (the handoff-06
+   way) made no difference: both test runs (rate weight 1e-5) stalled
+   either way.
 
 Also (handoff 06): the thrust ~ n|n| has zero gradient at n = 0. The
 controller model used n*sqrt(n^2 + n0^2) with n0 = 100 rpm
