@@ -70,7 +70,7 @@ class NMPC:
                "nose_x", "nose_y", "nose_z", "tail_x", "tail_y", "tail_z"]
     IDX_BRAKE, IDX_TRACK, IDX_PITCH = 0, 1, 2
     IDX_BODY = 3
-    N_SBX = 4  # soft state bounds: x, y, z, surge
+    N_SBX = 5  # soft state bounds: x, y, z, surge, theta (entries 0-3 and 10 of _idxbx)
 
     def __init__(self, casadi_model, Ts, N_horizon, update_solver_settings, config=None, walls=None,
                  limits=None, control_period=None):
@@ -235,6 +235,10 @@ class NMPC:
         act_ubx = np.array([b["vbs"][1], b["lcg"][1], tv, tv, n2_hi, n2_hi], dtype=float)
         lbx = np.r_[np.array(pos_lo, dtype=float), [surge_min], act_lbx, [0.0]]
         ubx = np.r_[np.array(pos_hi, dtype=float), [surge_max], act_ubx, [self.v_theta_max(cfg)]]
+        if self.IDX_THETA in self._idxbx():
+            # Progress stays on the path: 0 <= theta <= path length (set_theta_max).
+            lbx = np.r_[lbx[:-1], [0.0], lbx[-1:]]
+            ubx = np.r_[ubx[:-1], [getattr(self, "theta_max", _INACTIVE)], ubx[-1:]]
         return lbx, ubx
 
     @staticmethod
@@ -242,7 +246,24 @@ class NMPC:
         return float(cfg["bounds"]["surge"][1])
 
     def _idxbx(self):
-        return np.r_[[0, 1, 2], [7], [13, 14, 15, 16, 17, 18], [self.IDX_VTHETA]]
+        """Bounded states: position (soft), surge (soft), the six commands,
+        theta (path mode: 0 .. path length, so the linearised reference is
+        never used beyond the end of the path), v_theta."""
+        return np.r_[[0, 1, 2], [7], [13, 14, 15, 16, 17, 18], [self.IDX_THETA], [self.IDX_VTHETA]]
+
+    def _idxsbx(self):
+        """Which entries of _idxbx are soft: position, surge, theta. Theta is
+        soft because x0 carries the previous v_theta: at the end of the path a
+        hard bound made stage 1 infeasible (QP failure)."""
+        return np.r_[np.arange(4), [10]]
+
+    def set_theta_max(self, solver, theta_max):
+        """Upper bound on progress (the path length), stages 1..N."""
+        self.theta_max = float(theta_max)
+        lbx, ubx = self.state_bounds(self.cfg, self.walls)
+        for k in range(1, self.N_horizon + 1):
+            self._set_bound(solver, k, "lbx", lbx)
+            self._set_bound(solver, k, "ubx", ubx)
 
     def _set_solver_options(self):
         so = self.cfg["ocp"]["solver"]
@@ -344,7 +365,7 @@ class NMPC:
         return np.r_[lh, blo], np.r_[uh, bhi]
 
     def slack_order(self):
-        return ["pos_x", "pos_y", "pos_z", "surge", "brake", "track", "pitch"] + ["body"] * 6
+        return ["pos_x", "pos_y", "pos_z", "surge", "theta", "brake", "track", "pitch"] + ["body"] * 6
 
     def slack_penalties(self, cfg):
         s = cfg["slack"]
@@ -365,7 +386,7 @@ class NMPC:
         lbx, ubx = np.full(len(idxbx), -_INACTIVE), np.full(len(idxbx), _INACTIVE)
         c.idxbx, c.lbx, c.ubx = idxbx, lbx, ubx
         c.idxbx_e, c.lbx_e, c.ubx_e = idxbx, lbx, ubx
-        idxsbx = np.arange(self.N_SBX)
+        idxsbx = self._idxsbx()
         c.idxsbx = idxsbx
         c.idxsbx_e = idxsbx
         h = ca.vertcat(*self._h_exprs())
@@ -568,6 +589,7 @@ class AreaTurnNMPC(NMPC):
     option.
     """
     MODEL_NAME = "SAM_area_turn"
+    N_SBX = 4  # soft state bounds: x, y, z, surge
     H_NAMES = ["pitch", "nose_x", "nose_y", "nose_z", "tail_x", "tail_y", "tail_z",
                "circle_nose", "circle_tail", "speed", "cross_offset"]
     IDX_PITCH = 0
@@ -602,6 +624,13 @@ class AreaTurnNMPC(NMPC):
     @staticmethod
     def v_theta_max(cfg):
         return float(np.deg2rad(cfg["progress"]["turn_rate_max_deg"]))
+
+    def _idxbx(self):
+        """As before handoff 07: theta (the heading change) is not bounded."""
+        return np.r_[[0, 1, 2], [7], [13, 14, 15, 16, 17, 18], [self.IDX_VTHETA]]
+
+    def _idxsbx(self):
+        return np.arange(self.N_SBX)
 
     def compute_stage_cost(self, x, u, p, terminal):
         psi_ref = p[self.IDX_P_PSI0] + p[self.IDX_P_DIR] * x[self.IDX_THETA]

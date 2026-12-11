@@ -33,7 +33,7 @@ WEIGHT_SWITCHES = {
     "heading_term": ["heading"],
     "pitch_term": ["pitch"],
 }
-SLACK_KEYS = ["pos_x", "pos_y", "pos_z", "surge", "brake", "track", "pitch", "body"]
+SLACK_KEYS = ["pos_x", "pos_y", "pos_z", "surge", "theta", "brake", "track", "pitch", "body"]
 
 
 def _merge(base, over, path=""):

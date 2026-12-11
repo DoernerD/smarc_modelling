@@ -114,6 +114,7 @@ slack:
   pos_y: [1.0e3, 1.0e4]
   pos_z: [1.0e3, 1.0e4]
   surge: [1.0e3, 1.0e4]               # per m/s
+  theta: [1.0e3, 1.0e4]               # per m of progress past the end of the path
   brake: [1.0e3, 1.0e3]               # per m^2/s^2
   track: [1.0e3, 1.0e4]               # per m^2
   pitch: [1.0e3, 1.0e4]               # per unit of sin(pitch)
@@ -171,9 +172,12 @@ progress:
     maxiter: 50
 
 completion:                           # COMPLETED after `debounce` ticks with all of:
-  near_end: 0.7                       # theta >= path length - near_end
-  speed: 0.12                         # |(u, v, w)| below this
-  position: 1.0                       # distance to the last waypoint below this
+  position: 0.25                      # m, along the path's end tangent from the end point (and progress at the end)
+  lateral: 0.4                        # m, across the end tangent. A 90-degree turn can end 0.3 m wide (physical
+                                      # plant, damping x1.2): with one radius of 0.25 m the run never completed and
+                                      # the solver then backed the vehicle up 2 m to cut the cross-track (h07 p2/cand)
+  heading_deg: 10.0                   # deg, hull axis to the path's end tangent (3-D angle)
+  speed: 0.1                          # m/s, |(u, v, w)| below this
   debounce: 3
 
 init:                                 # first solve of a mission

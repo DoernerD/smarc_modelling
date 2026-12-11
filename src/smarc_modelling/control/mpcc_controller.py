@@ -111,9 +111,6 @@ class MPCCController(ControllerBase):
         self.traj_index = 0
         self.trajectory = None
 
-        self._vel_stop_threshold = cfg["completion"]["speed"]
-        self._final_pos_tolerance = cfg["completion"]["position"]
-        self._completion_debounce_required = cfg["completion"]["debounce"]
         self._completion_debounce_count = 0
 
         self.wp_array = np.zeros(self.nx + self.nu)
@@ -152,6 +149,8 @@ class MPCCController(ControllerBase):
         self._goal_pos = self.trajectory[-1, :3].copy()
         self._completion_debounce_count = 0
         self._compute_arc_lengths()
+        # End of the spline (= last waypoint) and its unit tangent, for completion.
+        self._end_point, self._end_tangent, _ = self._get_path_geometry(self.theta_total)
 
     def set_waypoint(self, pos, quat_wxyz):
         """Single-waypoint mode target (ref_is_trajectory=False)."""
@@ -211,7 +210,7 @@ class MPCCController(ControllerBase):
         p_terminal = self._terminal_params()
         self.ocp_solver.set(self.N_horizon, "p", p_terminal)
         yref_e = np.zeros(self.nmpc.n_terminal_cost)
-        yref_e[4] = cfg["progress"]["terminal_v_theta"]
+        yref_e[4] = self._terminal_target()
         self.ocp_solver.cost_set(self.N_horizon, "yref", yref_e)
 
         def set_x0():
@@ -219,7 +218,7 @@ class MPCCController(ControllerBase):
             self.ocp_solver.set(0, "ubx", x_current)
         set_x0()
 
-        near_end = self.theta_total > 0 and self.theta >= self.theta_total - cfg["completion"]["near_end"]
+        near_end = self.theta_total > 0 and self.theta >= self.theta_total - 1.0   # no kick in the last metre
         self.rpm_kick(needed=self.ref_is_traj and not near_end)
         start_time = self.now()
         status, ok = self.solve_with_failure_handling(x_current, set_x0)
@@ -263,33 +262,37 @@ class MPCCController(ControllerBase):
         end_theta_time = self.now()
         theta_solver = float(self.ocp_solver.get(1, "x")[self.nmpc.IDX_THETA])
 
-        # Completion: near the path end, slow and close to the last waypoint,
-        # for `debounce` consecutive ticks.
+        # Completion (handoff 07): at the end of the path (progress at the
+        # end, within completion.position of the end point along the end
+        # tangent and completion.lateral across it), pointing along
+        # the path's end tangent (within completion.heading_deg, 3-D angle of
+        # the hull axis) and slow (|(u, v, w)| < completion.speed), for
+        # `debounce` consecutive ticks. (Before: within 1 m of the last
+        # waypoint and slow, which accepted a 90-degree turn 35 degrees done.)
         completed = False
-        theta_near_end = (
-            self.theta_total > 0 and self.theta >= self.theta_total - cfg["completion"]["near_end"]
-        )
-        if self.ref_is_traj and theta_near_end:
-            total_speed = np.linalg.norm(x_current[7:10])
-            d_to_final = np.linalg.norm(x_current[:3] - self.trajectory[-1, :3])
-            stopped = total_speed < self._vel_stop_threshold
-            at_goal = d_to_final < self._final_pos_tolerance
-            self._loginfo(
-                f"Final WP: speed={total_speed:.3f} m/s, d={d_to_final:.3f} m, "
-                f"debounce={self._completion_debounce_count}/{self._completion_debounce_required}"
-            )
-            if stopped and at_goal:
-                self._completion_debounce_count += 1
-            else:
-                self._completion_debounce_count = 0
-            if self._completion_debounce_count >= self._completion_debounce_required:
+        cc = cfg["completion"]
+        traj_idx = self.traj_index
+        if self.ref_is_traj and self.theta_total > 0:
+            total_speed = float(np.linalg.norm(x_current[7:10]))
+            rel = x_current[:3] - self._end_point
+            d_to_final = float(np.linalg.norm(rel))
+            # Along the end tangent (negative: short of the end) and across it.
+            along = float(np.dot(rel, self._end_tangent))
+            across = float(np.linalg.norm(rel - along * self._end_tangent))
+            fwd = np.array(self.nmpc.forward_axis(x_current), dtype=float)
+            ang = float(np.degrees(np.arccos(np.clip(np.dot(fwd, self._end_tangent), -1.0, 1.0))))
+            self.end_errors = dict(dist=d_to_final, along=along, across=across, angle_deg=ang, speed=total_speed)
+            at_end = (self.theta >= self.theta_total - 2.0 * cc["position"]
+                      and abs(along) < cc["position"] and across < cc["lateral"])
+            ok_end = (at_end and ang < cc["heading_deg"] and total_speed < cc["speed"]
+                      and not emergency and self.ctrl_state == ACTIVE)
+            self._completion_debounce_count = self._completion_debounce_count + 1 if ok_end else 0
+            if at_end:
+                traj_idx = max(0, self.traj_len - 1)
+            if self._completion_debounce_count >= cc["debounce"]:
                 self._loginfo_once("Trajectory complete — signalling COMPLETED")
                 completed = True
                 traj_idx = self.traj_len
-            else:
-                traj_idx = max(0, self.traj_len - 1)
-        else:
-            traj_idx = self.traj_index
 
         t_loop = self.now() - t_loop_start
         sol = mpc_solution if mpc_solution is not None else np.full(self.nx, np.nan)
@@ -345,16 +348,31 @@ class MPCCController(ControllerBase):
         """Stage parameters, and the progress-speed target per stage: v_target,
         ramped down to the floor over the last `distance` of path when
         addons.end_speed_ramp is on."""
-        ramp = self.cfg["addons"]["end_speed_ramp"]
         for stage in range(self.N_horizon):
             self.ocp_solver.set(stage, "p", self._stage_params(stage))
             yref_k = np.zeros(self.nmpc.n_stage_cost)
-            if self.ref_is_traj and self.theta_total > 0 and ramp["enabled"]:
-                remaining_k = max(self.theta_total - self.path_theta_hat[stage], 0.0)
-                yref_k[4] = max(ramp["floor"], self._v_target * (remaining_k / ramp["distance"]))
-            else:
-                yref_k[4] = self._v_target
+            yref_k[4] = self._progress_target(self.path_theta_hat[stage])
             self.ocp_solver.cost_set(stage, "yref", yref_k)
+
+    def _progress_target(self, theta_hat):
+        """Progress-speed target at a stage whose reference sits at theta_hat.
+        With addons.end_speed_ramp: v_target ramped down to its floor over the
+        last `distance` of path. Without: v_target, and 0 once the reference
+        has reached the end of the path (theta is bounded by the path length,
+        so the vehicle is asked to stop there)."""
+        if not (self.ref_is_traj and self.theta_total > 0):
+            return self._v_target
+        ramp = self.cfg["addons"]["end_speed_ramp"]
+        remaining = max(self.theta_total - theta_hat, 0.0)
+        if ramp["enabled"]:
+            return max(ramp["floor"], self._v_target * (remaining / ramp["distance"]))
+        return self._v_target if remaining > 1e-6 else 0.0
+
+    def _terminal_target(self):
+        if self.cfg["addons"]["end_speed_ramp"]["enabled"] or not self.ref_is_traj:
+            return self.cfg["progress"]["terminal_v_theta"]
+        th = getattr(self, "_terminal_theta", self.path_theta_hat[-1])
+        return min(self.cfg["progress"]["terminal_v_theta"], self._progress_target(th))
 
     def _seed_stages(self, x0, target_pos):
         """Initial guess: positions interpolated toward target_pos, warm RPM,
@@ -430,8 +448,10 @@ class MPCCController(ControllerBase):
         # The warm-up uses the last stage's reference for the terminal stage.
         self.ocp_solver.set(self.N_horizon, "p", self._terminal_params(self.ref[-1, :]))
         yref_e = np.zeros(self.nmpc.n_terminal_cost)
-        yref_e[4] = cfg["progress"]["terminal_v_theta"]
+        yref_e[4] = self._terminal_target()
         self.ocp_solver.cost_set(self.N_horizon, "yref", yref_e)
+        if self.ref_is_traj and self.theta_total > 0:
+            self.nmpc.set_theta_max(self.ocp_solver, self.theta_total)
 
         status = -1
         for i in range(cfg["init"]["warmup_solves"]):
@@ -561,6 +581,7 @@ class MPCCController(ControllerBase):
                 self.ref[stage, 6] = sy * cp
 
             theta_terminal = min(self.path_theta_hat[-1] + v_far * self._dt, self.theta_total)
+            self._terminal_theta = theta_terminal
             p_term, t_term_local, _ = self._get_path_geometry(theta_terminal)
             if la["enabled"]:
                 theta_term_ahead = min(theta_terminal + heading_offset, self.theta_total)

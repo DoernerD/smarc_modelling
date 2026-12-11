@@ -666,7 +666,9 @@ def summarize(P, cols, ctrl, completed, statuses, solve_times, step):
         completed=bool(completed),
         time_s=round(float(P[-1, c["t"]]), 1),
         progress=f"{ctrl.theta:.2f}/{ctrl.theta_total:.2f}",
-        end_dist_m=round(float(np.linalg.norm(pos[-1] - sp[-1])), 2),
+        end_dist_m=round(float(np.linalg.norm(pos[-1] - sp[-1])), 3),
+        end_angle_deg=round(float((getattr(ctrl, "end_errors", None) or {}).get("angle_deg", float("nan"))), 1),
+        cross_track_rms_m=round(float(np.sqrt(np.mean(d ** 2))), 3),
         max_cross_track_m=round(float(d.max()), 3),
         max_cross_track_joined_m=round(float(d_joined.max()), 3),
         mean_cross_track_m=round(float(d.mean()), 3),
@@ -773,7 +775,8 @@ def prebuild(specs):
                 n.setup()
 
 
-SUMMARY_COLS = ["name", "completed", "time_s", "progress", "end_dist_m", "max_cross_track_joined_m", "frac_outside_tube",
+SUMMARY_COLS = ["name", "completed", "time_s", "progress", "end_dist_m", "end_angle_deg", "max_cross_track_joined_m",
+                "cross_track_rms_m", "frac_outside_tube",
                 "depth_range_m", "pitch_range_deg", "mean_pitch_deg", "lcg_mean", "frac_reverse",
                 "solver_fail_frac", "emergency_frac", "longest_stall_s", "wall_time_s"]
 

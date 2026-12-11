@@ -138,6 +138,51 @@ on 0 to 60 rpm, inside that plant's 200 rpm dead band, and nothing moved.
 - The complementarity "rpm_deadzone" constraint is removed (it was disabled
   in both modes).
 
+## End of the path (handoff 07, 2a)
+
+- The h06 Unity straight dive (neutral start, trace
+  `h06_sd_default_neutralstart`):
+  - At 25 s the vehicle was 0.5 m before the end at u = 0.34 m/s; the
+    brake funnel allows about 0.14 m/s there.
+  - The QP failed at that point, with LCG swinging 12 → 100 %.
+  - The emergency state (VBS 0) lifted the vehicle from 1.37 m to 0.63 m.
+  - It then sat 0.3 m past the end, with VBS 35–77 % and LCG 9–95 %, for
+    70 s without completing.
+- Causes:
+  - The reference kept moving past the end of the path. Progress (theta)
+    was not bounded by the path length; the progress-speed floor and the
+    terminal progress target asked for 0.1 m/s at the end. The linearised
+    reference therefore pointed beyond the last waypoint [I: from the h06
+    code and the trace; not isolated in a test].
+  - With VBS and LCG rate weights of 5e-4 and 2e-3, the Unity-like plant
+    falls into a pitch/LCG limit cycle near the end [V: h07 p2/review3,
+    variant "default_rates": both 90° dives fail]. The rate weights went
+    to 5e-3 and 0.2, which is section 2b.
+  - The old completion check (within 1 m of the last waypoint and slow)
+    could not see where the vehicle was relative to the end.
+- Changes:
+  - **Progress is bounded.** Theta now lies between 0 and the path length
+    (`set_theta_max`). The bound is soft (slack `theta`): with a hard bound,
+    stage 1 became infeasible at the end, because x0 carries the previous
+    v_theta.
+  - **Progress target.** The target is v_target until the reference reaches
+    the end, then 0. The terminal target is the smaller of
+    `terminal_v_theta` and that.
+  - **Completion check.** Completion needs all of the following for
+    `debounce` ticks:
+    - along the end tangent, within `completion.position` (0.25 m) of the
+      end point;
+    - across it, within `completion.lateral` (0.4 m);
+    - hull axis within 10° of the end tangent (3-D angle);
+    - |(u, v, w)| < 0.1 m/s;
+    - not in the emergency state.
+  - Why a separate lateral tolerance: a 90° turn can end 0.3 m wide of
+    the path (physical plant, damping ×1.2). With a single 0.25 m radius
+    that run never completed, and the solver backed the vehicle up 2 m to
+    reduce the cross-track (h07 p2/cand).
+  - **Metrics.** `end_errors` gives distance, along, across, angle and
+    speed. The sim summary carries `end_angle_deg` and `cross_track_rms_m`.
+
 ## Reverted experiments (no trace left in the code)
 
 - **Gated anti-reverse residual** `straight_gate * max(0, -u)`, weight 100:
