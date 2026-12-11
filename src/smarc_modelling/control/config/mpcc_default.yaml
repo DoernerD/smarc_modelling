@@ -9,7 +9,7 @@
 # Not here, because they are not tuning:
 #   - the model, including actuator lags and rates: smarc_modelling
 #     vehicles/sam_params.py and vehicles/params/sam_<set>.yaml (identified);
-#   - tank walls, hull half-length and the pitch limit (DVL bottom lock):
+#   - tank walls, hull nose and tail lengths and the pitch limit (DVL bottom lock):
 #     the platform file, sam_diving_controller/config/platform_<name>.yaml.
 #
 # [R] = changing it needs a solver rebuild (new generated code). The build

@@ -354,7 +354,7 @@ class MPCCController(ControllerBase):
     # ---- solver inputs -------------------------------------------------------
 
     def _hull(self):
-        return self.nmpc.limits["hull_half_length"]
+        return [self.nmpc.limits["hull_nose"], self.nmpc.limits["hull_tail"]]
 
     def _stage_params(self, stage):
         """Parameter vector of one stage (layout in control.NMPC)."""

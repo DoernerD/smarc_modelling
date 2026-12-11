@@ -70,7 +70,8 @@ class AreaTurnController(ControllerBase):
         self.theta = float(np.clip(self.turned, 0.0, self.total))
 
     def _params(self):
-        return np.r_[self.centre, self.psi0, self.direction, self.z_ref, self.nmpc.limits["hull_half_length"]]
+        lim = self.nmpc.limits
+        return np.r_[self.centre, self.psi0, self.direction, self.z_ref, lim["hull_nose"], lim["hull_tail"]]
 
     def _targets(self):
         """theta_hat per stage (propagated at the target rate) and the

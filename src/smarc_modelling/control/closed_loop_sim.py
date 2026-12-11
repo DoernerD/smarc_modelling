@@ -167,7 +167,7 @@ def load_platform(platform_file):
             p = yaml.safe_load(f)
         p.setdefault("walls", TANK_WALLS)
         return p
-    return {"walls": TANK_WALLS, "limits": {"hull_half_length": 0.75, "pitch_max_deg": 45.0}}
+    return {"walls": TANK_WALLS, "limits": {"hull_nose": 0.66, "hull_tail": 0.77, "pitch_max_deg": 45.0}}
 
 
 def load_walls(platform_file):
@@ -388,18 +388,19 @@ def run_area(spec, cfg):
 
 
 def body_points_xy(P, c, L):
+    """Nose and tail positions per row; L = (nose length, tail length)."""
     q = P[:, [c["qw"], c["qx"], c["qy"], c["qz"]]]
     fx = 1 - 2 * (q[:, 2] ** 2 + q[:, 3] ** 2)
     fy = 2 * (q[:, 1] * q[:, 2] + q[:, 0] * q[:, 3])
     fz = 2 * (q[:, 1] * q[:, 3] - q[:, 0] * q[:, 2])
     f = np.column_stack((fx, fy, fz))
     pos = P[:, [c["x"], c["y"], c["z"]]]
-    return pos + L * f, pos - L * f
+    return pos + L[0] * f, pos - L[1] * f
 
 
 def summarize_area(P, cols, ctrl, completed, statuses, solve_times, rate, walls):
     c = {k: i for i, k in enumerate(cols)}
-    L = ctrl.nmpc.limits["hull_half_length"]
+    L = (ctrl.nmpc.limits["hull_nose"], ctrl.nmpc.limits["hull_tail"])
     nose, tail = body_points_xy(P, c, L)
     cen = ctrl.centre
     r_n = np.linalg.norm(nose[:, :2] - cen, axis=1)
@@ -446,7 +447,7 @@ def plot_area(P, cols, ctrl, summary, fname):
     import matplotlib.pyplot as plt
     c = {k: i for i, k in enumerate(cols)}
     t = P[:, c["t"]]
-    L = ctrl.nmpc.limits["hull_half_length"]
+    L = (ctrl.nmpc.limits["hull_nose"], ctrl.nmpc.limits["hull_tail"])
     nose, tail = body_points_xy(P, c, L)
     cen, R = ctrl.centre, float(ctrl.cfg["area"]["radius"])
     fig = plt.figure(figsize=(14, 10), layout="constrained")

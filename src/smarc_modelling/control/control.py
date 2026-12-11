@@ -28,13 +28,18 @@ _INACTIVE = 1e9
 
 
 def platform_limits(limits):
-    """Platform limits with defaults filled in: {"walls", "hull_half_length",
-    "pitch_max_deg"}. `limits` is the platform dict (or a subset of it)."""
+    """Platform limits with defaults filled in: {"walls", "hull_nose",
+    "hull_tail", "pitch_max_deg"}. hull_nose / hull_tail: distance from the
+    vehicle origin (base_link, CO) forward to the nose tip and back to the
+    rearmost point, along the hull axis (m). `limits` is the platform dict (or
+    a subset of it); a legacy single hull_half_length sets both."""
     lim = dict(limits or {})
     plat = dict(lim.get("limits") or {})
+    half = plat.get("hull_half_length", lim.get("hull_half_length", 0.75))
     return {
         "walls": lim.get("walls"),
-        "hull_half_length": float(plat.get("hull_half_length", lim.get("hull_half_length", 0.75))),
+        "hull_nose": float(plat.get("hull_nose", lim.get("hull_nose", half))),
+        "hull_tail": float(plat.get("hull_tail", lim.get("hull_tail", half))),
         "pitch_max_deg": plat.get("pitch_max_deg", lim.get("pitch_max_deg")),
     }
 
@@ -75,7 +80,7 @@ class NMPC:
         :param update_solver_settings: True = always generate and build the solver
         :param config: config dict (mpcc_config.load_config()); None = default file
         :param walls: platform tank walls {"x": [..], "y": [..], "z": [..]}
-        :param limits: platform dict or {"limits": {"hull_half_length", "pitch_max_deg"}}
+        :param limits: platform dict or {"limits": {"hull_nose", "hull_tail", "pitch_max_deg"}}
         :param control_period: period of the one-step integrator that gives the
             published command (s); None = Ts
         """
@@ -161,11 +166,12 @@ class NMPC:
                 2 * (q1 * q2 + q0 * q3),
                 2 * (q1 * q3 - q0 * q2))
 
-    def body_points(self, x, half_length):
-        """Nose and tail points (on the hull axis, +/- half_length from CO)."""
+    def body_points(self, x, nose_length, tail_length):
+        """Nose and tail points on the hull axis: nose_length ahead of CO,
+        tail_length behind it."""
         f = self.forward_axis(x)
-        nose = [x[i] + half_length * f[i] for i in range(3)]
-        tail = [x[i] - half_length * f[i] for i in range(3)]
+        nose = [x[i] + nose_length * f[i] for i in range(3)]
+        tail = [x[i] - tail_length * f[i] for i in range(3)]
         return nose, tail
 
     def body_point_bounds(self, cfg, walls):
@@ -266,13 +272,13 @@ class NMPC:
 
     def _n_params(self):
         # p = [state_ref(nx), control_ref(nu), goal_pos(3), t_hat(3), theta_hat(1),
-        #      t_local_hat(3), hull_half_length(1)]
+        #      t_local_hat(3), hull_nose(1), hull_tail(1)]
         # t_hat (lookahead tangent) feeds the cost; t_local_hat (tangent at
         # theta_hat) feeds the track constraint.
         self.IDX_P_GOAL = self.nx + self.nu
         self.IDX_P_T = self.IDX_P_GOAL + 3
-        self.IDX_P_HULL = self.IDX_P_T + 7
-        return self.nx + self.nu + 11
+        self.IDX_P_HULL = self.IDX_P_T + 7     # nose, tail
+        return self.nx + self.nu + 12
 
     def stage_weights(self, cfg):
         return mpcc_config.stage_weights(cfg)
@@ -322,7 +328,7 @@ class NMPC:
         h_track = ca.dot(e_c, e_c)
         # Pitch limit on sin(pitch) = -fwd_z (valid only while |pitch| < 90 deg).
         h_pitch = -self.forward_axis(x)[2]
-        nose, tail = self.body_points(x, p[self.IDX_P_HULL])
+        nose, tail = self.body_points(x, p[self.IDX_P_HULL], p[self.IDX_P_HULL + 1])
         return [brake_h, t1**2 * (1.0 - t1**2), t2**2 * (1.0 - t2**2), h_track, h_pitch] + nose + tail
 
     def h_bounds(self, cfg, walls=None):
@@ -513,7 +519,7 @@ class AreaTurnNMPC(NMPC):
     theta is the heading change done (rad), and it drives the heading
     reference psi_ref = psi0 + dir * theta. No path terms.
 
-    Parameters p = [centre_x, centre_y, psi0, dir, z_ref, hull_half_length]
+    Parameters p = [centre_x, centre_y, psi0, dir, z_ref, hull_nose, hull_tail]
     Stage residual: [e_heading, v_theta, z - z_ref, sin(pitch), centre_x err,
                      centre_y err, u, v, yaw_rate, rudder, stern, u(7)] = 18
     Terminal:       [first 11, w] = 12
@@ -539,8 +545,8 @@ class AreaTurnNMPC(NMPC):
         self.IDX_P_PSI0 = 2
         self.IDX_P_DIR = 3
         self.IDX_P_ZREF = 4
-        self.IDX_P_HULL = 5
-        return 6
+        self.IDX_P_HULL = 5     # nose, tail
+        return 7
 
     def stage_weights(self, cfg):
         w = cfg["weights"]
@@ -574,7 +580,7 @@ class AreaTurnNMPC(NMPC):
         x, p = self.model.x, self.model.p
         rpm_dz = float(cfg["addons"]["rpm_deadzone"]["rpm"])
         t1, t2 = x[17] / rpm_dz, x[18] / rpm_dz
-        nose, tail = self.body_points(x, p[self.IDX_P_HULL])
+        nose, tail = self.body_points(x, p[self.IDX_P_HULL], p[self.IDX_P_HULL + 1])
         c = p[self.IDX_P_CENTRE:self.IDX_P_CENTRE + 2]
         circ_n = (nose[0] - c[0]) ** 2 + (nose[1] - c[1]) ** 2
         circ_t = (tail[0] - c[0]) ** 2 + (tail[1] - c[1]) ** 2

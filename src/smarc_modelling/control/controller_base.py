@@ -262,9 +262,9 @@ class ControllerBase:
 
     def common_trace(self, x_current, published, emergency, vbs_fb, lcg_fb):
         f = self.nmpc.forward_axis(x_current)
-        L = self.nmpc.limits["hull_half_length"]
-        nose = [x_current[i] + L * f[i] for i in range(3)]
-        tail = [x_current[i] - L * f[i] for i in range(3)]
+        ln, lt = self.nmpc.limits["hull_nose"], self.nmpc.limits["hull_tail"]
+        nose = [x_current[i] + ln * f[i] for i in range(3)]
+        tail = [x_current[i] - lt * f[i] for i in range(3)]
         W = self.walls
         if W:
             clear = min(min(p[0] - W["x"][0], W["x"][1] - p[0], p[1] - W["y"][0], W["y"][1] - p[1],
