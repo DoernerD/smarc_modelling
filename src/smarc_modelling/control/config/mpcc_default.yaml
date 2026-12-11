@@ -83,8 +83,9 @@ bounds:
     clearance: 0.3                    # m, nose and tail to each wall and to the floor
   position_box:
     # Box on the vehicle centre, derived from the platform's tank walls shrunk by
-    # `margin`, except: x_min sits on the start wall (the wall lock guards it)
-    # and z_min is `surface_z` (above the surface; not a wall).
+    # `margin`, except: x_min sits on the start wall and z_min is `surface_z`
+    # (above the surface; not a wall). (The wall and depth locks that used to
+    # raise x_min / z_min were removed in handoff 06: inactive in every run.)
     margin: 0.5
     surface_z: -0.5
     # The box used until now. It cannot be reproduced by one margin (it needs
@@ -128,20 +129,6 @@ addons:
     radius: 0.5
   pitch_limit:                        # soft |pitch| <= the platform's limits.pitch_max_deg (DVL bottom lock)
     enabled: true
-  # Locks raise the lower bound of the centre box once armed. The bound at
-  # stage k is min(min, measured + k * step * recover_speed), so a vehicle
-  # already on the wrong side is asked to come back at recover_speed, not to
-  # jump (never an impossible constraint).
-  wall_lock:                          # once x >= threshold, raise the box x_min to `min`
-    enabled: true
-    threshold: 1.7
-    min: 1.5
-    recover_speed: 0.1                # m/s
-  depth_lock:                         # once z >= threshold, raise the box z_min to `min`
-    enabled: true
-    threshold: 0.5
-    min: 0.3
-    recover_speed: 0.05               # m/s
   angle_penalties: {enabled: true}    # weights.rudder_angle and weights.stern_angle
   yaw_rate_penalty: {enabled: true}   # weights.yaw_rate
   speed_sync: {enabled: true}         # weights.speed_sync

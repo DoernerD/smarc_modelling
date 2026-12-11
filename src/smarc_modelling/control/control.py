@@ -61,9 +61,6 @@ class NMPC:
     IDX_LAG0 = 21
     MODEL_NAME = "SAM_equation_system"
 
-    # Index of x, z inside the state-bound vectors lbx/ubx.
-    IDX_X_BOX = 0
-    IDX_Z_BOX = 2
     # Nonlinear constraints (con_h), path mode.
     H_NAMES = ["brake", "dz1", "dz2", "track", "pitch",
                "nose_x", "nose_y", "nose_z", "tail_x", "tail_y", "tail_z"]
@@ -220,8 +217,7 @@ class NMPC:
 
     def state_bounds(self, cfg, walls=None):
         """Position box (soft), surge (soft), commands (hard), v_theta (hard).
-        The box is inactive when bounds.limits = body_points (the locks may
-        still raise its lower x and z, see the controller)."""
+        The box is inactive when bounds.limits = body_points."""
         b = cfg["bounds"]
         if b["limits"] == "body_points":
             pos_lo, pos_hi = [-_INACTIVE] * 3, [_INACTIVE] * 3
@@ -462,7 +458,6 @@ class NMPC:
                 solver.cost_set(k, field, val)
         self.cfg = cfg
         self.walls = walls
-        self.box_lbx = lbx.copy()
 
     @staticmethod
     def _set_bound(solver, stage, field, value):

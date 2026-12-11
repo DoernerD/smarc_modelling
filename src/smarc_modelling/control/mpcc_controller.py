@@ -49,7 +49,6 @@ TRACE_HEADER = [
     "e_c", "e_l", "e_sync", "yaw_err_deg",
     "cmd_stern", "cmd_rudder", "cmd_rpm1", "cmd_rpm2",
     "solve_time_s",
-    "depth_locked", "wall_locked",
     "traj_idx", "traj_len",
     # Track-constraint diagnostics: what the tube sees (local tangent) vs the
     # true distance to the spline, worst stage over the horizon.
@@ -132,8 +131,6 @@ class MPCCController(ControllerBase):
         self.path_theta_hat = np.zeros(self.N_horizon)      # linearisation point per stage
         self._terminal_t_local = np.zeros(3)
         self._v_target = cfg["progress"]["v_target"]
-        self._depth_locked = False
-        self._wall_locked = False
 
         self._spl_x = self._spl_y = self._spl_z = None
         self.spl_eval_x = self.spl_eval_y = self.spl_eval_z = None
@@ -179,32 +176,6 @@ class MPCCController(ControllerBase):
 
     # ---- one control tick ----------------------------------------------------
 
-    def _apply_locks(self, x_current):
-        """Wall and depth locks: once armed, raise the centre box's lower x / z
-        bound toward `min`, at most `recover_speed` per second ahead of the
-        measured value (never asks for an impossible jump)."""
-        cfg = self.cfg
-        base = self.nmpc.box_lbx
-        changes = {}
-        for name, idx, attr in (("depth_lock", self.nmpc.IDX_Z_BOX, "_depth_locked"),
-                                ("wall_lock", self.nmpc.IDX_X_BOX, "_wall_locked")):
-            lk = cfg["addons"][name]
-            now = float(x_current[idx])
-            if lk["enabled"] and not getattr(self, attr) and now >= lk["threshold"]:
-                setattr(self, attr, True)
-                self._loginfo(f"{name} armed at {now:.2f} m (threshold={lk['threshold']}, min={lk['min']})")
-            if getattr(self, attr) and lk["enabled"]:
-                rec = float(lk.get("recover_speed", 0.0))
-                changes[idx] = [max(base[idx], min(lk["min"], now + k * self.mpc_rate * rec)
-                                    if rec > 0 else lk["min"]) for k in range(self.N_horizon + 1)]
-        if not changes:
-            return
-        for k in range(1, self.N_horizon + 1):
-            lbx = self.ocp_solver.constraints_get(k, "lbx")
-            for idx, vals in changes.items():
-                lbx[idx] = vals[k]
-            self.ocp_solver.constraints_set(k, "lbx", lbx)
-
     def step(self, x13, vbs, lcg, trace_time=None, debug=False):
         """One control tick. x13: [x y z qw qx qy qz u v w p q r] (mocap, FRD);
         vbs, lcg: feedback in model convention.
@@ -234,7 +205,6 @@ class MPCCController(ControllerBase):
             return StepResult(command=dict(self.emergency), emergency=True, x_current=x_current,
                               ctrl_state=self.ctrl_state)
 
-        self._apply_locks(x_current)
 
         # Parameters and progress-speed targets per stage.
         self._set_stage_params_and_yref()
@@ -427,7 +397,6 @@ class MPCCController(ControllerBase):
         self._seed_stages(x_current, None)
         self._set_stage_params_and_yref()
         self.ocp_solver.set(self.N_horizon, "p", self._terminal_params())
-        self._apply_locks(x_current)
 
     def initialize_mpc(self, x13, vbs, lcg):
         """Seed the solver: positions interpolated toward the first target,
@@ -437,8 +406,6 @@ class MPCCController(ControllerBase):
             self.ocp_solver.reset()
         except Exception:
             pass
-        self._depth_locked = False
-        self._wall_locked = False
         self._x13 = np.asarray(x13, dtype=float)
 
         target_pos = None
@@ -804,7 +771,6 @@ class MPCCController(ControllerBase):
             f"{cmd_stern:+.4f}", f"{cmd_rudder:+.4f}",
             f"{cmd_rpm1:+.1f}", f"{cmd_rpm2:+.1f}",
             f"{solve_time:.5f}",
-            int(self._depth_locked), int(self._wall_locked),
             int(self.traj_index), int(self.traj_len),
             f"{e_c_local0:.4f}",
             f"{path_dist_actual:.4f}",

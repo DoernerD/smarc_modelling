@@ -234,7 +234,7 @@ class AreaTurnController(ControllerBase):
             "ref_x": self.centre[0], "ref_y": self.centre[1], "ref_z": self.z_ref,
             "ref_yaw_deg": math.degrees(psi_ref), "yaw_err_deg": math.degrees(err),
             "cmd_stern": cmd[15], "cmd_rudder": cmd[16], "cmd_rpm1": cmd[17], "cmd_rpm2": cmd[18],
-            "solve_time_s": f"{solve_time:.5f}", "depth_locked": 0, "wall_locked": 0,
+            "solve_time_s": f"{solve_time:.5f}",
             "traj_idx": int(self._debounce > 0), "traj_len": 1,
         }
         n_path = TRACE_HEADER.index("t_local_z") + 1
