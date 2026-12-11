@@ -433,6 +433,9 @@ class SAM_casadi:
         # Extract Euler angles
         quat = eta[3:7]
         quat = self.normalize_safe(quat)  # quat/ca.norm_2(quat)
+        self.quat = quat
+        # Yaw only for the water current below; the restoring terms use the
+        # rotation itself (calculate_g), not Euler angles.
         self.psi, self.theta, self.phi = quaternion_to_angles_ca(quat)
         # Relative velocities due to current
         u_c = self.V_c * ca.cos(self.beta_c - self.psi)
@@ -644,9 +647,8 @@ class SAM_casadi:
         Calculate gravity vector
         """
         self.W = self.m * self.g
-        self.g_vec = gvect_ca(
-            self.W, self.B, self.theta, self.phi, self.p_OG_O, self.p_OB_O
-        )
+        # From the rotation, not Euler angles: valid at +/-90 deg pitch.
+        self.g_vec = gvect_quat_ca(self.W, self.B, self.quat, self.p_OG_O, self.p_OB_O)
 
     def calculate_tau(self, u):
         """

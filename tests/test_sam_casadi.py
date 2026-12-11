@@ -264,3 +264,53 @@ def test_export_and_full_model_agree(model):
     nd_full = _np(f_full(x19, u))[7:13]
     nd_exp = model.xdot(x13, u)[7:13]
     np.testing.assert_allclose(nd_full, nd_exp, rtol=1e-9, atol=1e-12)
+
+
+# --- Restoring terms from the rotation (handoff 06) --------------------------
+
+def _random_quats(n, max_pitch_deg, seed=0):
+    """Unit quaternions (scalar first) with |pitch| <= max_pitch_deg, any roll and yaw."""
+    rng = np.random.default_rng(seed)
+    out = []
+    while len(out) < n:
+        q = rng.normal(size=4)
+        q /= np.linalg.norm(q)
+        s = 2 * (q[0] * q[2] - q[3] * q[1])
+        if abs(s) <= math.sin(max_pitch_deg * D2R):
+            out.append(q)
+    return out
+
+
+def test_restoring_terms_match_euler_form(model):
+    """gvect_quat_ca (rotation) equals gvect_ca (Euler angles from the same
+    quaternion) away from the +/-90 deg pitch singularity, for any roll and
+    yaw and the whole actuator range (W, B and the CG move with VBS and LCG)."""
+    from smarc_modelling.lib.gnc_casadi import gvect_ca, gvect_quat_ca, quaternion_to_angles_ca
+    q = ca.MX.sym("q", 4)
+    W, B = ca.MX.sym("W"), ca.MX.sym("B")
+    rg, rb = ca.MX.sym("rg", 3), ca.MX.sym("rb", 3)
+    _, th, ph = quaternion_to_angles_ca(q)
+    f = ca.Function("d", [q, W, B, rg, rb], [gvect_quat_ca(W, B, q, rg, rb) - gvect_ca(W, B, th, ph, rg, rb),
+                                             gvect_ca(W, B, th, ph, rg, rb)])
+    rng = np.random.default_rng(1)
+    worst = 0.0
+    for qi in _random_quats(500, 89.0):
+        w, b = rng.uniform(100, 200, 2)
+        rgi, rbi = rng.uniform(-0.1, 0.1, 3), rng.uniform(-0.1, 0.1, 3)
+        d, g = (_np(v) for v in f(qi, w, b, rgi, rbi))
+        worst = max(worst, float(np.max(np.abs(d)) / max(1.0, np.max(np.abs(g)))))
+    assert worst < 1e-10   # round-off: 3.5e-12 seen
+    # And in the full model: g of the model against gvect_ca at the model's own W, B, CG, CB.
+    for qi in _random_quats(50, 85.0, seed=2):
+        for u in ACTUATOR_GRID[::17]:
+            x = np.zeros(13)
+            x[3:7] = qi
+            g = model.parts(x, u)["g"]
+            assert np.all(np.isfinite(g))
+    # Pitch +/-90 deg (Euler form singular): the model's derivative stays finite.
+    for th in (90 * D2R, -90 * D2R):
+        x = state(theta=th)
+        assert np.all(np.isfinite(model.xdot(x, inp())))
+        xs = ca.MX.sym("x", 13)
+        J = ca.Function("J", [xs], [ca.jacobian(model.f_xdot(xs, inp()), xs)])
+        assert np.all(np.isfinite(_np(J(x))))

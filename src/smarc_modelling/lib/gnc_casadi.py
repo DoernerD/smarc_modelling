@@ -160,6 +160,30 @@ def quaternion_to_dcm_ca(q):
 
     return dcm
 
+def gvect_quat_ca(W, B, quat, r_bg, r_bb):
+    """
+    Restoring forces and moments about CO (6x1), as gvect_ca, but from the
+    rotation itself instead of Euler angles: no singularity at +/-90 deg pitch.
+
+    k = R(q)^T e3 is the world "down" axis in the body frame (NED/FRD);
+    with Euler angles k = [-sin(theta), cos(theta) sin(phi), cos(theta) cos(phi)].
+    Force  f = -(W - B) k,  moment m = k x (W r_bg - B r_bb).
+    Numerically equal to gvect_ca away from the singularity
+    (tests/test_sam_casadi.py::test_restoring_terms_match_euler_form).
+
+    Inputs:
+        W, B: weight and buoyancy (N)
+        quat: unit quaternion [q0, q1, q2, q3] (scalar first), body to world
+        r_bg, r_bb: CG and CB with respect to CO (m)
+    """
+    q0, q1, q2, q3 = quat[0], quat[1], quat[2], quat[3]
+    k = ca.vertcat(2 * (q1 * q3 - q0 * q2),
+                   2 * (q2 * q3 + q0 * q1),
+                   1 - 2 * (q1 ** 2 + q2 ** 2))
+    a = W * ca.vertcat(r_bg[0], r_bg[1], r_bg[2]) - B * ca.vertcat(r_bb[0], r_bb[1], r_bb[2])
+    return ca.vertcat(-(W - B) * k, ca.cross(k, a))
+
+
 def quaternion_to_angles_ca(quat):
         """
         Parameters:
